@@ -1,20 +1,47 @@
 # Porting BorrowSanitizer to macOS on Apple Silicon
 
 This guide lists the smallest set of changes needed to get BSan running on
-`aarch64-apple-darwin`, and the open problems that cannot be settled without a
-Mac. Nothing here has been built or run on macOS.
+`aarch64-apple-darwin`, what has already been tried, and the open problems that
+need a Mac to settle. Nothing here has been built or run on macOS.
 
-Every claim about LLVM is tied to a line in the LLVM tree that BSan pins
-(`llvm_sha` in `config.toml`, `1b9c0d5`). Links of the form `[L:path#Ln]` below
-all share this prefix:
+**What it was checked against**
 
-```
-https://github.com/rust-lang/llvm-project/blob/1b9c0d5ff9bbe7634aead059efe6b11a7eeba145/
-```
+- BSan: upstream [`BorrowSanitizer/bsan`](https://github.com/BorrowSanitizer/bsan)
+  `main` at `c2f69b21` (2026-12-28). All BSan paths and line numbers refer to
+  that commit, not to older forks, where `llvm-rt/` is `bsan-rt/llvm-wrapper/`
+  and `llvm-pass/` is `bsan-pass/`.
+- Ian McCormack's branch
+  [`icmccorm/support-macos`](https://github.com/BorrowSanitizer/bsan/tree/icmccorm/support-macos)
+  at `51db2b95` (2026-08-31), called "the branch" below.
+- LLVM: the nightly pin in `config.toml`, `92e03af`. LLVM paths are relative to
+  `https://github.com/rust-lang/llvm-project/blob/92e03afdfa564c44fe05fac9cc43180df9a9859d/`.
 
 Items marked **Unverified** are inferences that no source confirmed.
 
-## 1. How the upstream sanitizers start up on Darwin
+## 1. Where things stand
+
+| Work | State |
+|---|---|
+| Building clang for Darwin ([#331](https://github.com/BorrowSanitizer/bsan/pull/331)) | On `main`. The PR shows as closed, but its commits landed through [#332](https://github.com/BorrowSanitizer/bsan/pull/332). |
+| Start-up refactor and `SANITIZER_LINUX` guards ([#333](https://github.com/BorrowSanitizer/bsan/pull/333)) | On `main`. Described as "helpful for eventual macOS support". |
+| Building the plugin and runtime on macOS (the branch) | Not merged, no PR, no recorded reason for stopping. |
+| Accepting Darwin in the LLVM pass | Not started. |
+| `cargo-bsan` support | Not started. |
+
+The branch cannot run an instrumented program:
+
+- The pass still stops with "unsupported operating system" on Darwin.
+- The branch's `xb` sets one `BSAN_RT` variable, but its `cargo-bsan` still
+  reads `BSAN_RT_LLVM` and `BSAN_RT_RUST`.
+
+It is 133 commits behind `main` and conflicts in 14 files, mostly because of
+the directory renames. Re-apply its changes by hand instead of merging it.
+
+Rust's CI publishes the toolchain archives `xb setup` needs (`rust` and
+`rust-dev`) for `aarch64-apple-darwin` at the pinned commit. Whether the
+matching clang archive is in BSan's GitHub releases is **unverified**.
+
+## 2. How the upstream sanitizers start up on Darwin
 
 Mach-O has no `.preinit_array`. `SANITIZER_CAN_USE_PREINIT_ARRAY` is 1 only for
 Linux, Fuchsia, NetBSD and Solaris, and the comment above it reads
@@ -65,160 +92,188 @@ Linux, Fuchsia, NetBSD and Solaris, and the comment above it reads
 
 ### What BSan should copy
 
-BSan is closest to ASan structurally (it has `BsanInitFromRtl`,
-`TryBsanInitFromRtl` and a `BSAN_DYNAMIC` define already), so the ASan pattern
-is the smaller change:
+BSan is closest to ASan: it already has `BsanInitFromRtl`, `TryBsanInitFromRtl`
+and a `BSAN_DYNAMIC` define. Use the same four triggers:
 
 1. A static initialiser in the dylib, under `BSAN_DYNAMIC`.
-2. The existing `bsan.module_ctor` call to `__bsan_init`
-   (`bsan-pass/BorrowSanitizer.cpp:553`) as a second trigger.
-3. Init on first malloc-zone entry.
-4. Early return to the real function from every other interceptor until init
-   has finished.
+2. The existing `bsan.module_ctor` call to `__bsan_init`.
+3. Initialisation on the first intercepted malloc call.
+4. Every other interceptor calls the real function until start-up finishes.
 
-## 2. Minimum changes
+## 3. Minimum changes
 
-Ordered so that each step can be tested before the next.
+"Branch" means Ian's branch already has this change and it can be carried over.
 
-### Step 1: let the build tooling accept the host
+### Step 1: build the plugin and runtime
 
-| File | Change |
-|---|---|
-| `bsan-script/src/main.rs:17` | Add `aarch64-apple-darwin` to `TARGETS`. |
-| `bsan-script/src/commands.rs:483-498` | Stop assuming `libclang_rt.bsan-<arch>.a` under `lib/linux`. Darwin runtimes are named `<name>_<os>_dynamic` (`compiler-rt/cmake/Modules/AddCompilerRT.cmake#L229-L233`), and clang looks for `libclang_rt.<name>_osx_dynamic.dylib` under `lib/darwin` (`clang/lib/Driver/ToolChains/Darwin.cpp#L1522-L1546`). |
-| `bsan-pass/CMakeLists.txt` | Add `-undefined dynamic_lookup` to the plugin's link flags on Apple so LLVM symbols resolve from rustc at load time. **Unverified** against this LLVM build. |
-| `cargo-bsan/src/setup.rs:80` | Use `.dylib` for the plugin on macOS. `xb` already does (`bsan-script/src/commands.rs:593`). |
-| `cargo-bsan/src/setup.rs:98-108` | Look up the Darwin runtime name instead of `…-<arch>.a`. |
+| File | Change | Source |
+|---|---|---|
+| `bsan-script/src/main.rs:17` | Add `aarch64-apple-darwin` to `TARGETS`. | Branch |
+| `llvm-pass/CMakeLists.txt` | Link the plugin with `-undefined dynamic_lookup` on Darwin. | Branch |
+| `bsan-script/src/commands.rs`, `LlvmRt::cmake` | Set `COMPILER_RT_ENABLE_MACCATALYST=OFF` and `DARWIN_osx_ARCHS=arm64`. | Branch |
+| `bsan-script/src/commands.rs`, `LlvmRt::artifact` and `build` | On macOS, expect `libclang_rt.bsan_osx_dynamic.dylib` under `lib/darwin`. | Branch |
+| `bsan-script/src/commands.rs`, `BsanRt::build` | Mach-O symbols have an extra leading underscore, so pass `___bsan_*` to `llvm-objcopy -G`. With `__bsan_*` every symbol is hidden. | Branch |
+| `llvm-rt/CMakeLists.txt:84` | Remove `add_weak_symbols("bsan" …)`. It reads `weak_symbols.txt`, which was deleted in [#377](https://github.com/BorrowSanitizer/bsan/pull/377), so configuring on macOS should fail. | New |
 
-### Step 2: make the C++ runtime compile and start
+### Step 2: link the Rust runtime into the dylib
 
-| File | Change |
-|---|---|
-| `bsan-rt/llvm-wrapper/bsan_shadow.h:34-105` | Add a `SANITIZER_APPLE && __aarch64__` layout. Starting hypothesis: reuse the existing x86-64 Linux layout unchanged, since it already ends at `0x8000_0000_0000`, the same limit TSan assumes on macOS arm64. See roadblock A. |
-| `bsan-rt/llvm-wrapper/bsan_posix.cpp:2` | Widen the guard from `SANITIZER_LINUX` to POSIX. The code is the same pthread-key pattern ASan uses on Apple. `BlockSignals()` at line 32 needs a guard. |
-| `bsan-rt/llvm-wrapper/bsan.cpp` | Add the `BSAN_DYNAMIC` static initialiser (model: `asan_rtl.cpp#L580-L592`). |
-| `bsan-rt/llvm-wrapper/bsan.cpp:30-34` | The Rust anchor stays Linux-only; it is not needed once the Rust runtime is linked into the dylib (step 3). |
-| `bsan-rt/llvm-wrapper/bsan_preinit.cpp` | No change. It is already guarded by `SANITIZER_CAN_USE_PREINIT_ARRAY`. |
-| `bsan-rt/llvm-wrapper/bsan_interceptors.cpp:559-563` | Guard the `memalign`, `__libc_memalign` and `pvalloc` registrations with `SANITIZER_LINUX`, matching their definitions. |
-| `bsan-rt/llvm-wrapper/bsan_interceptors.cpp` (malloc family) | On Apple, drop the plain `malloc`/`calloc`/`realloc`/`free` interceptors and add a `bsan_malloc_mac.cpp` that defines the `COMMON_MALLOC_*` macros and includes `sanitizer_malloc_mac.inc`. `asan_malloc_mac.cpp` is a 100-line template. Call `ReplaceSystemMalloc()` during init. |
-| `bsan-rt/llvm-wrapper/bsan_interceptors.cpp` (common interceptors) | In `COMMON_INTERCEPTOR_ENTER`, return `REAL(func)` on Apple when the runtime is not initialised (model: `asan_interceptors.cpp#L128-L138`). |
-| `bsan-rt/llvm-wrapper/bsan_shadow.cpp:183-198` | No change. The `personality` re-exec is already Linux-only, and Darwin has no equivalent to add. |
+The C++ runtime has weak empty versions of the Rust entry points, so the Rust
+archive must be pulled in explicitly.
 
-### Step 3: link the Rust half of the runtime
+| File | Change | Source |
+|---|---|---|
+| `bsan-script/src/commands.rs`, `LlvmRt::build` | Build `bsan-rt` first, then link `libbsan_rt.a` into the dylib. The branch does this through `CMAKE_SHARED_LINKER_FLAGS`. | Branch |
+| `llvm-rt/bsan.cpp:38-42` | Enable the Rust anchor on Apple too. It has been Linux-only since #333; the branch predates that and relied on it. Without the anchor or `-force_load`, the linker can silently skip the archive. | New |
 
-The C++ runtime provides weak empty definitions of `__bsan_*_impl` and expects
-the Rust static library to override them at link time. With a dylib runtime,
-the simplest arrangement is to link `libbsan_rt.a` **into the dylib**:
+### Step 3: make the runtime compile
 
-| File | Change |
-|---|---|
-| `bsan-script/src/commands.rs` | Build `bsan-rt` before compiler-rt on macOS and pass its path to CMake. |
-| `bsan-rt/llvm-wrapper/CMakeLists.txt:79-96` | Add `-Wl,-force_load,<libbsan_rt.a>` to `LINK_FLAGS` in the `APPLE` branch. |
-| `bsan-script/src/commands.rs:532` | The `llvm-objcopy -w -G __bsan_*` step needs checking on Mach-O, where C symbols carry a leading underscore. **Unverified.** |
+| File | Change | Source |
+|---|---|---|
+| `llvm-rt/bsan_platform.h:47-110` | Add an Apple arm64 memory layout. **Do not reuse the x86-64 layout unchanged**, as the branch does; see roadblock A. | New |
+| `llvm-rt/bsan_linux.cpp` | Share the thread-specific-data functions with Apple, and guard `BlockSignals()`. Keep `membarrier` Linux-only; see roadblock B. | Partly branch |
+| `llvm-rt/bsan_interceptors.h:19-38` | Make the `BSAN_INTERCEPT_FUNC*` macros empty on Apple, where dyld installs interceptors. This also covers the `memalign`, `__libc_memalign` and `pvalloc` registrations. | Branch |
+| `llvm-rt/bsan_interceptors.cpp:230` | Guard `malloc_usable_size`, a glibc function. | New |
+| `llvm-rt/bsan_interceptors.cpp:374` | Make `miri_promise_symbolic_alignment` a plain exported function on Apple. The Apple `INTERCEPTOR` macro takes the address of the original (`compiler-rt/lib/interception/interception.h#L141-L155`), and this one has no original. | New |
 
-`weak_symbols.txt` passes `-Wl,-U,<symbol>` for each listed name
-(`compiler-rt/cmake/Modules/SanitizerUtils.cmake#L66-L69`). That only matters if
-the Rust symbols are left undefined in the dylib, which this arrangement avoids.
+### Step 4: make the runtime start
 
-### Step 4: teach the pass about Darwin
+| File | Change | Source |
+|---|---|---|
+| `llvm-rt/bsan.cpp` | Add the `BSAN_DYNAMIC` static initialiser (model: `compiler-rt/lib/asan/asan_rtl.cpp#L580-L592`). | New |
+| New `llvm-rt/bsan_malloc_mac.cpp` | Define the `COMMON_MALLOC_*` macros and include `sanitizer_malloc_mac.inc`, using `asan_malloc_mac.cpp` as the template. Exclude the existing malloc-family interceptors on Apple, and call `ReplaceSystemMalloc()` during start-up. | New |
+| `llvm-rt/bsan_interceptors.cpp:418-424` | On Apple, call the real function if the runtime is not ready, instead of trying to start it (model: `compiler-rt/lib/asan/asan_interceptors.cpp#L128-L138`). | New |
+
+### Step 5: teach the pass about Darwin
 
 | File | Change |
 |---|---|
-| `bsan-pass/BorrowSanitizer.cpp:252-267` | Add a Darwin case to the OS switch with a `MemoryMapParams` that matches the layout from step 2. |
-| `bsan-pass/BorrowSanitizer.cpp:3246-3259` | Return `VarArgNoOpHelper` for Darwin. The AArch64 helper assumes the standard `va_list`; Apple's ABI differs (see roadblock C). |
-| `bsan-pass/BorrowSanitizer.cpp:582-592` | Match Mach-O constructor sections as well as `.init_array`. **Unverified** which section names rustc emits there. |
+| `llvm-pass/BorrowSanitizer.cpp:278-293` | Accept Darwin on aarch64, with constants that match the layout from step 3. |
+| `llvm-pass/BorrowSanitizer.cpp:3575-3588` | Use `VarArgNoOpHelper` on Darwin at first; see roadblock E. |
+| `llvm-pass/BorrowSanitizer.cpp:586-595` | Recognise Mach-O constructor sections as well as `.init_array`. **Unverified** which section names rustc emits. |
 
-### Step 5: fix the driver's link line
+### Step 6: teach `cargo-bsan` about Darwin
 
-All in `cargo-bsan/src/phases.rs`:
-
-| Lines | Change |
+| File | Change |
 |---|---|
-| 68 | Do not pass `BSAN_SYSTEM_LIBS` on macOS. |
-| 349-353, 384-387 | Link the dylib by path and add an rpath to its directory, as clang does for sanitizer dylibs (`clang/lib/Driver/ToolChains/Darwin.cpp#L1496-L1506`). Drop `-u __bsan_preinit_anchor`. |
-| 355-365, 388-398 | No-op mode uses `--defsym`, which lld's Mach-O port does not define; it offers `-alias` (`lld/MachO/Options.td#L643-L646`). See roadblock F. |
-| 369-374 | The LTO flags can stay: lld's Mach-O port defines `--lto-O`, `--lto-newpm-passes=` and `--load-pass-plugin` (`lld/MachO/Options.td#L95`, `#L197`, `#L201`). |
+| `cargo-bsan/src/setup.rs:76` | Look for the plugin with a `.dylib` extension. `xb` already builds that name. |
+| `cargo-bsan/src/setup.rs:85-113` | Look for the single runtime dylib, and stop requiring `libbsan_rt.a`. |
+| `cargo-bsan/src/phases.rs`, `bsan_rustflags` | Link the dylib and add an rpath to its directory, as clang does (`clang/lib/Driver/ToolChains/Darwin.cpp#L1496-L1506`). Drop `-lstatic`, `-u,__bsan_preinit_anchor` and the separate Rust runtime. |
+| `cargo-bsan/src/phases.rs`, `bsan_ldflags` | Same, and skip `BSAN_SYSTEM_LIBS` with its `--push-state,--no-as-needed`, which are ELF linker options. |
 
-## 3. Roadblocks
+The LTO flags can stay: lld's Mach-O port has `--lto-O`, `--lto-newpm-passes=`
+and `--load-pass-plugin` (`lld/MachO/Options.td#L95`, `#L197`, `#L201`).
 
-These need a Mac to resolve. They are ordered by how likely they are to force a
-design change.
+## 4. Roadblocks
 
-### A. Is a fixed layout viable?
+Ordered by how likely they are to force a design change.
 
-- BSan needs fixed shadow, origin, metadata and allocator regions. ASan avoids
-  the question on Apple arm64 by picking its shadow at run time; BSan's
-  XOR mapping cannot do that without a redesign.
-- TSan shows a fixed 47-bit layout works on macOS arm64, but its low
-  application range is 2 TB (`tsan_platform.h#L79-L80`) where BSan's x86-64
-  `app-1` is 1 TB. Whether anything maps between 1 TB and 2 TB is **unverified**.
-- There is no re-exec fallback on Darwin, so a layout that does not fit is a
-  fatal start-up error.
+### A. The obvious memory layout collides with macOS's own malloc
 
-### B. Thread-locals read by instrumented code
+macOS's nano allocator prefers a fixed region starting at `0x600000000000`
+([`nano_zone_common.h`](https://github.com/apple-oss-distributions/libmalloc/blob/main/src/nano_zone_common.h)).
+With 2^15 regions of 512 MB
+([`nanov2_zone.h`](https://github.com/apple-oss-distributions/libmalloc/blob/main/src/nanov2_zone.h))
+it can reach `0x700000000000`. BSan's x86-64 layout uses the same range:
 
-- The pass reads `__bsan_param_tls`, `__bsan_marker` and others directly, with
-  the initial-exec TLS model (`bsan-pass/BorrowSanitizer.cpp:109-115`).
-- Neither ASan nor TSan instrumentation does this on Darwin, and MSan, which
-  does, is not supported there
-  ([Clang docs](https://clang.llvm.org/docs/MemorySanitizer.html)). There is no
-  upstream precedent.
-- dyld allocates a thread's TLS block lazily on first access
-  ([dyld `threadLocalVariables.c`](https://opensource.apple.com/source/dyld/dyld-195.5/src/threadLocalVariables.c.auto.html)).
-  If that allocation goes through the interposed `malloc`, BSan's own
-  interceptor would touch the same thread-locals while they are being created.
-  **Unverified**, but it is the reason to test this early.
-- TSan's answer is a pthread key plus a static main-thread state. Adopting that
-  would change how the pass passes provenance across calls.
+| Range | BSan x86-64 layout |
+|---|---|
+| `0x6000…` to `0x6100…` | origin-1 |
+| `0x6100…` to `0x6200…` | metadata |
+| `0x6200…` to `0x7000…` | invalid (protected) |
 
-### C. Variadic functions
+- If libmalloc gets there first, BSan's availability check fails and start-up
+  aborts. Darwin has no re-exec fallback.
+- If BSan gets there first, libmalloc appears to give up on the nano zone:
+  users of ASan and TSan report "nano zone abandoned due to inability to
+  reserve vm space" ([example](https://github.com/ocaml/ocaml/issues/13858)).
+- Which happens first is **unverified**. TSan's macOS layout also leaves this
+  range out of its application memory (`compiler-rt/lib/tsan/rtl/tsan_platform.h#L45-L89`).
+- Setting `MallocNanoZone=0` disables the nano zone, which is a quick way to
+  test the rest of the layout.
+- A safer design leaves `0x6000…` to `0x7000…` unused, which means moving
+  origin-1 and metadata.
 
-- Apple's arm64 ABI always puts variadic arguments on the stack
+### B. The garbage collector depends on Linux `membarrier`
+
+Added in #377, after the branch was written. The collector sets a flag and
+calls `Membarrier()` (`llvm-rt/bsan_global.cpp:33-38`). This lets threads skip
+a hardware fence on a hot path (`llvm-rt/bsan_thread.cpp:192-214`). None of the
+compiler-rt files checked for this guide use `membarrier`.
+
+- **Simplest fix:** on Apple, use a sequentially consistent fence on both
+  sides: in place of `Membarrier()`, and in place of the
+  `atomic_signal_fence` in `TryEnterUnsafeMode`. This is the standard form of
+  the same algorithm. The cost is a real fence on the hot path.
+- **Related slowdown:** on Darwin, sanitizer_common's `FutexWait` only yields
+  and `FutexWake` does nothing
+  (`compiler-rt/lib/sanitizer_common/sanitizer_mac.cpp#L500-L505`). Threads
+  waiting for the collector will spin. That is correct, but wasteful.
+
+### C. Thread-locals read by instrumented code
+
+- The pass reads `__bsan_marker`, `__bsan_param_tag_tls`, `__bsan_shadow_stack`
+  and others directly (`llvm-pass/BorrowSanitizer.cpp:714-724`), using the
+  initial-exec model (line 135). How that lowers on Mach-O is **unverified**.
+- MSan works this way but does not support macOS
+  ([Clang docs](https://clang.llvm.org/docs/MemorySanitizer.html)), so there is
+  no upstream example.
+- dyld allocates a thread's storage on first access
+  ([dyld source](https://opensource.apple.com/source/dyld/dyld-195.5/src/threadLocalVariables.c.auto.html)).
+  If that goes through the intercepted `malloc`, BSan would touch the same
+  thread-locals while they are being created. **Unverified**, so test it early.
+
+### D. Recognising instrumented callers of `malloc`
+
+- `INST_CALLER(malloc)` compares the function address the caller stored in
+  `__bsan_marker` with `malloc` as seen inside the runtime
+  (`llvm-rt/bsan_interceptors.h:12`, `llvm-rt/bsan.cpp:307-319`).
+- On Apple, `REAL(x)` is just `x`
+  (`compiler-rt/lib/interception/interception.h#L276`), so inside the runtime
+  that name means the real `malloc`. Instrumented code probably stores the
+  wrapper's address instead. The comparison would then fail and allocations
+  would get no provenance. **Unverified.**
+- Likely fix: accept `WRAP(malloc)` as well.
+- `sanitizer_malloc_mac.inc` uses the same macro for `malloc` and for the zone
+  callback `__sanitizer_mz_malloc` (lines 135-139 and 206-210), so the
+  provenance code must handle being called from either.
+
+### E. Variadic functions
+
+- Apple always passes variadic arguments on the stack
   ([Apple](https://developer.apple.com/tutorials/data/documentation/xcode/writing-arm64-code-for-apple-platforms.md)),
   and `va_list` is a plain `char*`
   ([JDK-8263512](https://bugs.openjdk.org/browse/JDK-8263512)).
-- MSan's pass selects its AArch64 helper for any AArch64 triple with no Darwin
-  check (`MemorySanitizer.cpp#L9436-L9437`), so there is no upstream Darwin
-  helper to port.
-- The no-op helper gets things running; correct provenance for variadics needs
-  a new helper.
+- MSan uses its AArch64 helper for every AArch64 target with no Darwin check
+  (`llvm/lib/Transforms/Instrumentation/MemorySanitizer.cpp#L9436-L9437`), so
+  there is nothing upstream to port.
+- The no-op helper is enough to get running. Tracking variadics needs a new one.
 
-### D. Allocation provenance through the malloc zone
+### F. Threads not created through `pthread_create`
 
-- BSan's interceptors write the returned pointer's provenance into the return
-  slot, and decide whether the caller is instrumented by comparing
-  `__bsan_marker` with the function's address (`INST_CALLER`,
-  `bsan_interceptors.h:4`).
-- With a malloc zone, allocations arrive through zone callbacks, not through a
-  function the caller named. Whether the marker comparison still holds under
-  dyld interposition is **unverified**.
+BSan registers threads in its `pthread_create` interceptor, but Grand Central
+Dispatch creates its own workers. ASan intercepts the dispatch functions
+(`compiler-rt/lib/asan/asan_mac.cpp#L162-L219`) and TSan installs a pthread
+hook (`compiler-rt/lib/tsan/rtl/tsan_platform_mac.cpp#L260-L266`). BSan needs
+one of the two.
 
-### E. Threads not created through `pthread_create`
+### G. No-op mode
 
-- BSan registers threads in its `pthread_create` interceptor.
-- On Darwin, Grand Central Dispatch creates worker threads itself. ASan handles
-  this with dispatch interceptors (`asan_mac.cpp#L162-L176`), and TSan with a
-  pthread introspection hook (`tsan_platform_mac.cpp#L260-L266`).
-- BSan needs one of the two before any program using libdispatch will work.
+It relies on `--defsym` to leave out the Rust runtime. lld's Mach-O port has no
+such option, and the Rust runtime will already be inside the dylib. This needs
+a second dylib or a run-time switch, and can wait.
 
-### F. No-op mode
+### H. CI and tests
 
-- With the Rust runtime inside the dylib, defining the anchor symbol to zero no
-  longer removes it. No-op mode needs a second dylib built without the Rust
-  half, or a run-time switch.
+There is no macOS job in the CI, image or benchmark workflows. UI test
+expectations may need macOS variants.
 
-### G. Toolchain, CI and tests
+## 5. Suggested order of work
 
-- The nightly clang build already targets `aarch64-apple-darwin`
-  (`.github/workflows/nightly.yml:57`). Whether `xb setup` can fetch every
-  other toolchain component for that target is **unverified**.
-- There is no macOS job in `ci.yml`, `image.yml` or the bench workflows.
-- UI test expectations may need per-platform variants.
-
-## 4. Suggested first experiments on a Mac
-
-1. Build the runtime dylib alone (steps 1 and 2) and load it into a trivial
-   uninstrumented C program. This tests the layout (A) and start-up.
-2. Add a thread-local read from a second image before `main` and from a new
-   thread. This tests B without involving the pass.
-3. Only then instrument a Rust "hello world" (steps 3 to 5).
+1. Ask Ian why the branch stopped, and whether it ever ran.
+2. Do steps 1 to 4, then load the dylib into a plain C program, with and
+   without `MallocNanoZone=0`. This settles the layout (A).
+3. Read a thread-local from a second image before `main`, and from a new
+   thread. This tests C without the pass.
+4. Do steps 5 and 6, then run an instrumented Rust "hello world" and check that
+   `malloc` returns real provenance (D).
+5. Run a multi-threaded program that triggers the collector (B).
