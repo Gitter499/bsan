@@ -129,11 +129,60 @@ archive must be pulled in explicitly.
 
 | File | Change | Source |
 |---|---|---|
-| `llvm-rt/bsan_platform.h:47-110` | Add an Apple arm64 memory layout. **Do not reuse the x86-64 layout unchanged**, as the branch does; see roadblock A. | New |
-| `llvm-rt/bsan_linux.cpp` | Share the thread-specific-data functions with Apple, and guard `BlockSignals()`. Keep `membarrier` Linux-only; see roadblock B. | Partly branch |
+| `llvm-rt/bsan_platform.h:47-110` | Add an Apple arm64 memory layout. Use the one below, not the x86-64 one the branch reuses. | New |
+| `llvm-rt/bsan_linux.cpp` | Share the thread-specific-data functions with Apple, and guard `BlockSignals()`. Keep `membarrier` Linux-only; see roadblock A. | Partly branch |
 | `llvm-rt/bsan_interceptors.h:19-38` | Make the `BSAN_INTERCEPT_FUNC*` macros empty on Apple, where dyld installs interceptors. This also covers the `memalign`, `__libc_memalign` and `pvalloc` registrations. | Branch |
 | `llvm-rt/bsan_interceptors.cpp:230` | Guard `malloc_usable_size`, a glibc function. | New |
 | `llvm-rt/bsan_interceptors.cpp:374` | Make `miri_promise_symbolic_alignment` a plain exported function on Apple. The Apple `INTERCEPTOR` macro takes the address of the original (`compiler-rt/lib/interception/interception.h#L141-L155`), and this one has no original. | New |
+
+### Memory layout for step 3
+
+The x86-64 layout does not work unchanged. macOS's nano allocator prefers a
+fixed region from `0x600000000000`
+([`nano_zone_common.h`](https://github.com/apple-oss-distributions/libmalloc/blob/main/src/nano_zone_common.h))
+that can reach `0x700000000000`
+([`nanov2_zone.h`](https://github.com/apple-oss-distributions/libmalloc/blob/main/src/nanov2_zone.h)),
+and the x86-64 layout claims or blocks all of it. This layout treats that region
+as application memory instead, so it does not matter which side starts first:
+
+```cpp
+const MappingDesc kMemoryLayout[] = {
+    {0x000000000000ULL, 0x020000000000ULL, MappingDesc::APP, "app-low"},
+    {0x020000000000ULL, 0x040000000000ULL, MappingDesc::ORIGIN, "origin-low"},
+    {0x040000000000ULL, 0x050000000000ULL, MappingDesc::METADATA, "metadata"},
+    {0x050000000000ULL, 0x200000000000ULL, MappingDesc::INVALID, "invalid"},
+    {0x200000000000ULL, 0x220000000000ULL, MappingDesc::SHADOW, "shadow-low"},
+    {0x220000000000ULL, 0x400000000000ULL, MappingDesc::ORIGIN, "origin-high"},
+    {0x400000000000ULL, 0x5e0000000000ULL, MappingDesc::SHADOW, "shadow-high"},
+    {0x5e0000000000ULL, 0x600000000000ULL, MappingDesc::INVALID, "invalid"},
+    {0x600000000000ULL, 0x700000000000ULL, MappingDesc::APP, "app-nano"},
+    {0x700000000000ULL, 0x740000000000ULL, MappingDesc::ALLOCATOR, "allocator"},
+    {0x740000000000ULL, 0x7e0000000000ULL, MappingDesc::APP, "app-high"},
+    {0x7e0000000000ULL, 0x800000000000ULL, MappingDesc::INVALID, "invalid"}};
+
+#define MEM_TO_SHADOW(mem) (((uptr)(mem)) ^ 0x200000000000ULL)
+#define SHADOW_TO_ORIGIN(shadow) (((uptr)(shadow)) - 0x1e0000000000ULL)
+
+const uptr kAllocatorSpace = 0x700000000000ULL;
+const uptr kAllocatorSpaceSize = 0x40000000000ULL; // 4T.
+const uptr kMetadataSpace = 0x040000000000ULL;
+```
+
+The matching pass constants are `AndMask = 0`, `XorMask = 0x200000000000`,
+`ShadowBase = 0` and `OriginBase = -0x1e0000000000` (as a wrapping `uint64_t`).
+
+**Why a fixed layout, like TSan's.** ASan searches for a free gap at start-up,
+which works because its shadow is 1/8 the size of application memory. BSan needs
+two bytes per byte, so covering all 128 TB would take 256 TB. TSan's own
+addresses do not fit either: it blocks `0x5a00…` to `0x7200…`, which includes the
+nano region, and exits if anything is already mapped there
+(`compiler-rt/lib/tsan/rtl/tsan_platform_posix.cpp#L103-L155`).
+
+The table passes the logic of `CheckMemoryLayout` (`llvm-rt/bsan_shadow.cpp:22`),
+and no regions overlap. **Unverified** until it runs on a Mac:
+
+- Nothing is already mapped in the shadow, origin, metadata or invalid ranges.
+- macOS allows 64 TB of shadow and origin to be reserved. TSan reserves 40 TB.
 
 ### Step 4: make the runtime start
 
@@ -148,7 +197,7 @@ archive must be pulled in explicitly.
 | File | Change |
 |---|---|
 | `llvm-pass/BorrowSanitizer.cpp:278-293` | Accept Darwin on aarch64, with constants that match the layout from step 3. |
-| `llvm-pass/BorrowSanitizer.cpp:3575-3588` | Use `VarArgNoOpHelper` on Darwin at first; see roadblock E. |
+| `llvm-pass/BorrowSanitizer.cpp:3575-3588` | Use `VarArgNoOpHelper` on Darwin at first; see roadblock D. |
 | `llvm-pass/BorrowSanitizer.cpp:586-595` | Recognise Mach-O constructor sections as well as `.init_array`. **Unverified** which section names rustc emits. |
 
 ### Step 6: teach `cargo-bsan` about Darwin
@@ -167,33 +216,7 @@ and `--load-pass-plugin` (`lld/MachO/Options.td#L95`, `#L197`, `#L201`).
 
 Ordered by how likely they are to force a design change.
 
-### A. The obvious memory layout collides with macOS's own malloc
-
-macOS's nano allocator prefers a fixed region starting at `0x600000000000`
-([`nano_zone_common.h`](https://github.com/apple-oss-distributions/libmalloc/blob/main/src/nano_zone_common.h)).
-With 2^15 regions of 512 MB
-([`nanov2_zone.h`](https://github.com/apple-oss-distributions/libmalloc/blob/main/src/nanov2_zone.h))
-it can reach `0x700000000000`. BSan's x86-64 layout uses the same range:
-
-| Range | BSan x86-64 layout |
-|---|---|
-| `0x6000…` to `0x6100…` | origin-1 |
-| `0x6100…` to `0x6200…` | metadata |
-| `0x6200…` to `0x7000…` | invalid (protected) |
-
-- If libmalloc gets there first, BSan's availability check fails and start-up
-  aborts. Darwin has no re-exec fallback.
-- If BSan gets there first, libmalloc appears to give up on the nano zone:
-  users of ASan and TSan report "nano zone abandoned due to inability to
-  reserve vm space" ([example](https://github.com/ocaml/ocaml/issues/13858)).
-- Which happens first is **unverified**. TSan's macOS layout also leaves this
-  range out of its application memory (`compiler-rt/lib/tsan/rtl/tsan_platform.h#L45-L89`).
-- Setting `MallocNanoZone=0` disables the nano zone, which is a quick way to
-  test the rest of the layout.
-- A safer design leaves `0x6000…` to `0x7000…` unused, which means moving
-  origin-1 and metadata.
-
-### B. The garbage collector depends on Linux `membarrier`
+### A. The garbage collector depends on Linux `membarrier`
 
 Added in #377, after the branch was written. The collector sets a flag and
 calls `Membarrier()` (`llvm-rt/bsan_global.cpp:33-38`). This lets threads skip
@@ -209,7 +232,7 @@ compiler-rt files checked for this guide use `membarrier`.
   (`compiler-rt/lib/sanitizer_common/sanitizer_mac.cpp#L500-L505`). Threads
   waiting for the collector will spin. That is correct, but wasteful.
 
-### C. Thread-locals read by instrumented code
+### B. Thread-locals read by instrumented code
 
 - The pass reads `__bsan_marker`, `__bsan_param_tag_tls`, `__bsan_shadow_stack`
   and others directly (`llvm-pass/BorrowSanitizer.cpp:714-724`), using the
@@ -222,7 +245,7 @@ compiler-rt files checked for this guide use `membarrier`.
   If that goes through the intercepted `malloc`, BSan would touch the same
   thread-locals while they are being created. **Unverified**, so test it early.
 
-### D. Recognising instrumented callers of `malloc`
+### C. Recognising instrumented callers of `malloc`
 
 - `INST_CALLER(malloc)` compares the function address the caller stored in
   `__bsan_marker` with `malloc` as seen inside the runtime
@@ -237,7 +260,7 @@ compiler-rt files checked for this guide use `membarrier`.
   callback `__sanitizer_mz_malloc` (lines 135-139 and 206-210), so the
   provenance code must handle being called from either.
 
-### E. Variadic functions
+### D. Variadic functions
 
 - Apple always passes variadic arguments on the stack
   ([Apple](https://developer.apple.com/tutorials/data/documentation/xcode/writing-arm64-code-for-apple-platforms.md)),
@@ -248,7 +271,7 @@ compiler-rt files checked for this guide use `membarrier`.
   there is nothing upstream to port.
 - The no-op helper is enough to get running. Tracking variadics needs a new one.
 
-### F. Threads not created through `pthread_create`
+### E. Threads not created through `pthread_create`
 
 BSan registers threads in its `pthread_create` interceptor, but Grand Central
 Dispatch creates its own workers. ASan intercepts the dispatch functions
@@ -256,13 +279,13 @@ Dispatch creates its own workers. ASan intercepts the dispatch functions
 hook (`compiler-rt/lib/tsan/rtl/tsan_platform_mac.cpp#L260-L266`). BSan needs
 one of the two.
 
-### G. No-op mode
+### F. No-op mode
 
 It relies on `--defsym` to leave out the Rust runtime. lld's Mach-O port has no
 such option, and the Rust runtime will already be inside the dylib. This needs
 a second dylib or a run-time switch, and can wait.
 
-### H. CI and tests
+### G. CI and tests
 
 There is no macOS job in the CI, image or benchmark workflows. UI test
 expectations may need macOS variants.
@@ -270,10 +293,11 @@ expectations may need macOS variants.
 ## 5. Suggested order of work
 
 1. Ask Ian why the branch stopped, and whether it ever ran.
-2. Do steps 1 to 4, then load the dylib into a plain C program, with and
-   without `MallocNanoZone=0`. This settles the layout (A).
+2. Do steps 1 to 4, then load the dylib into a plain C program. This confirms
+   the memory layout. If it fails, retry with `MallocNanoZone=0` to see whether
+   the nano allocator is involved.
 3. Read a thread-local from a second image before `main`, and from a new
-   thread. This tests C without the pass.
+   thread. This tests roadblock B without the pass.
 4. Do steps 5 and 6, then run an instrumented Rust "hello world" and check that
-   `malloc` returns real provenance (D).
-5. Run a multi-threaded program that triggers the collector (B).
+   `malloc` returns real provenance (C).
+5. Run a multi-threaded program that triggers the collector (A).
