@@ -1,2 +1,11 @@
-rust_sha = "75a75c3e0a67d3fa3d03982775f5bb0356e7b510"
-llvm_sha = "1b9c0d5ff9bbe7634aead059efe6b11a7eeba145"
+source = "nightly"
+
+[nightly]
+url = "https://ci-artifacts.rust-lang.org/rustc-builds/"
+rust_sha = "47a8f579a69d8698076118bb70e11452ce91d6b3"
+llvm_sha = "92e03afdfa564c44fe05fac9cc43180df9a9859d"
+
+[rolling]
+url = "https://github.com/BorrowSanitizer/rust/releases/download/"
+rust_sha = "a208754d560a6faaa91d02295fddc633fe892d7c"
+llvm_sha = "aab11ee0ea5ea9a1d462ad0bc1fae9d9bb643019"

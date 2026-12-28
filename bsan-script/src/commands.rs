@@ -8,10 +8,10 @@ use cmake::Config;
 use path_macro::path;
 use xshell::cmd;
 
+use crate::Command;
 use crate::env::{BsanEnv, Mode};
 use crate::stats::*;
-use crate::utils::install_git_hooks;
-use crate::Command;
+use crate::utils::{cmdq, install_git_hooks};
 
 impl Command {
     pub fn exec(
@@ -26,38 +26,35 @@ impl Command {
         match self {
             Command::Setup => Self::setup(env),
             Command::Clean => Self::clean(env),
-            Command::Ci { args, allow_unsafe_deps } => Self::ci(env, &args, allow_unsafe_deps),
-            Command::Doc { components, args } => components.iter().try_for_each(|c| {
-                c.doc(env, &args)?;
-                Ok(())
-            }),
+            Command::CI { args, allow_unsafe_deps } => Self::ci(env, &args, allow_unsafe_deps),
+            Command::Doc { components, args } =>
+                components.iter().try_for_each(|c| c.doc(env, &args)),
             Command::Bin { binary_name, args } => Self::bin(env, binary_name, &args),
             Command::Opt { args } => Self::opt(env, &args),
             Command::Fmt { check } => Self::fmt(env, check),
-            Command::Build { components, args } => components.iter().try_for_each(|c| {
-                c.build(env, &args)?;
-                Ok(())
-            }),
-            Command::Check { components, args } => components.iter().try_for_each(|c| {
-                c.check(env, &args)?;
-                Ok(())
-            }),
-            Command::Clippy { components, args } => {
-                components.iter().try_for_each(|c| c.clippy(env, &args))
-            }
-            Command::Test { components, args } => {
-                components.iter().try_for_each(|c| c.test(env, &args))
-            }
-            Command::Install { components, args } => {
-                components.iter().try_for_each(|c| c.install(env, &args))
-            }
-            Command::UI { bless, keep_sysroot, allow_unsafe_deps } => {
-                Self::ui(env, bless, keep_sysroot, allow_unsafe_deps)
-            }
-            Command::Miri { components, args } => components.iter().try_for_each(|c| {
-                c.miri(env, &args)?;
-                Ok(())
-            }),
+            Command::Build { components, args } =>
+                components.iter().try_for_each(|c| {
+                    c.build(env, &args)?;
+                    Ok(())
+                }),
+            Command::Check { components, args } =>
+                components.iter().try_for_each(|c| {
+                    c.check(env, &args)?;
+                    Ok(())
+                }),
+            Command::Clippy { components, args } =>
+                components.iter().try_for_each(|c| c.clippy(env, &args)),
+            Command::Test { components, args } =>
+                components.iter().try_for_each(|c| c.test(env, &args)),
+            Command::Install { components, args } =>
+                components.iter().try_for_each(|c| c.install(env, &args)),
+            Command::UI { bless, keep_sysroot, allow_unsafe_deps, libcxx, filters } =>
+                Self::ui(env, bless, keep_sysroot, allow_unsafe_deps, libcxx, &filters),
+            Command::Miri { components, args } =>
+                components.iter().try_for_each(|c| {
+                    c.miri(env, &args)?;
+                    Ok(())
+                }),
             Command::Inst { file, debug, args } => Self::inst(env, file, debug, &args),
             Command::Fix { keep_sysroot } => Self::fix(env, keep_sysroot),
             Command::Stats => Self::stats(env),
@@ -76,8 +73,8 @@ impl Command {
 
     fn fmt(env: &mut BsanEnv, check: bool) -> Result<()> {
         env.fmt(check)?;
-        BsanPass::fmt(env, check)?;
-        CompilerRt::fmt(env, check)
+        LlvmPass::fmt(env, check)?;
+        LlvmRt::fmt(env, check)
     }
 
     fn ui(
@@ -85,10 +82,16 @@ impl Command {
         bless: bool,
         keep_sysroot: bool,
         allow_unsafe_deps: bool,
+        libcxx: bool,
+        filters: &[String],
     ) -> Result<()> {
-        let config = TestConfig { keep_sysroot, allow_unsafe_deps, bless, fix: false };
+        let config =
+            TestConfig { keep_sysroot, allow_unsafe_deps, libcxx, bless, fix: false, filters };
 
         run_tests(env, config)?;
+        if !filters.is_empty() {
+            return Ok(());
+        }
 
         crate::all_components!().iter().try_for_each(|c| c.install(env, &[]))?;
 
@@ -105,9 +108,10 @@ impl Command {
             // We want to ensure that all formatting steps are completed for every component
             // before we try running more expensive checks, like unit and integration tests.
             Self::fmt(env, true)?;
+            LlvmPass::tidy(env)?;
             components.iter().try_for_each(|c| c.clippy(env, args))?;
             components.iter().try_for_each(|c| c.test(env, args))?;
-            Self::ui(env, false, false, allow_unsafe_deps)
+            Self::ui(env, false, false, allow_unsafe_deps, true, &[])
         })
     }
 
@@ -123,24 +127,23 @@ impl Command {
     }
 
     fn opt(env: &mut BsanEnv, args: &[String]) -> Result<()> {
-        let pass = env.build_artifact(BsanPass, args)?;
+        let pass = env.build_artifact(LlvmPass, args)?;
         let pass = pass.to_str().unwrap();
         let opt = env.target_binary("opt");
-        cmd!(env.sh, "{opt} --load-pass-plugin={pass} -passes=bsan {args...}").quiet().run()?;
+        cmdq!(env.sh, "{opt} --load-pass-plugin={pass} -passes=bsan {args...}").run()?;
         Ok(())
     }
 
     fn inst(env: &mut BsanEnv, file: String, debug: bool, args: &[String]) -> Result<()> {
         env.in_mode(Mode::Release, |env| {
-            let plugin = env.build_artifact(BsanPass, &[])?;
-
+            let plugin = env.build_artifact(LlvmPass, &[])?;
             let rust_runtime = if debug {
                 env.build_artifact(BsanRt, &["--features".to_string(), "debug".to_string()])?
             } else {
                 env.build_artifact(BsanRt, &[])?
             };
 
-            let llvm_runtime = env.build_artifact(CompilerRt, &[])?;
+            let llvm_runtime = env.build_artifact(LlvmRt, &[])?;
             let cargo_bsan = env.build_artifact(CargoBsan, &[])?;
             let sysroot_dir = path!(&env.target_dir / "sysroot");
 
@@ -156,11 +159,10 @@ impl Command {
             let flags = String::from_utf8(flags.stdout)?;
             let flags = flags.split_whitespace().collect::<Vec<_>>();
 
-            cmd!(env.sh, "rustc {file}")
+            cmdq!(env.sh, "rustc {file}")
                 .args(flags)
                 .args(args)
                 .arg(format!("--sysroot={}", sysroot_dir.display()))
-                .quiet()
                 .run()?;
 
             drop(env_guards);
@@ -172,10 +174,12 @@ impl Command {
     fn stats(env: &mut BsanEnv) -> Result<()> {
         let root = &env.root_dir;
         let pass = count_rs(&path!(root / "tests" / "pass"))?
-            + count_rs(&path!(root / "tests" / "pass-dep"))?;
+            + count_rs(&path!(root / "tests" / "pass-dep"))?
+            + count_rs(&path!(root / "tests" / "cxx" / "pass"))?;
         let miri_pass = count_rs(&path!(root / "tests" / "miri-tests" / "pass"))?;
         let fail = count_rs(&path!(root / "tests" / "fail"))?
-            + count_rs(&path!(root / "tests" / "fail-dep"))?;
+            + count_rs(&path!(root / "tests" / "fail-dep"))?
+            + count_rs(&path!(root / "tests" / "cxx" / "fail"))?;
         let miri_fail = count_rs(&path!(root / "tests" / "miri-tests" / "fail"))?;
         let mirilli_fail = count_rs(&path!(root / "tests" / "fail-dep" / "mirilli"))?;
         let miri_should_pass = count_rs(&path!(root / "tests" / "miri-tests" / "should-pass"))?;
@@ -232,14 +236,21 @@ impl Command {
     }
 
     fn fix(env: &mut BsanEnv, keep_sysroot: bool) -> Result<()> {
-        let config = TestConfig { keep_sysroot, bless: false, fix: true, allow_unsafe_deps: false };
+        let config = TestConfig {
+            keep_sysroot,
+            bless: false,
+            fix: true,
+            allow_unsafe_deps: false,
+            libcxx: false,
+            filters: &[],
+        };
         run_tests(env, config)?;
         Ok(())
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-struct TestConfig {
+struct TestConfig<'a> {
     /// Record test output as canonical
     bless: bool,
     /// If tests that "should" fail or pass have the correct
@@ -253,17 +264,22 @@ struct TestConfig {
     /// that we can recreate with BorrowSanitizer. This should only
     /// be used in CI, or in a secure environment.
     allow_unsafe_deps: bool,
+    /// Builds tests with C++ dependencies. This will also build an
+    /// instrumented copy of libc++.
+    libcxx: bool,
+    /// Only run ui tests whose path contains one of these filters.
+    filters: &'a [String],
 }
 
-fn run_tests(env: &mut BsanEnv, config: TestConfig) -> Result<(), anyhow::Error> {
+fn run_tests(env: &mut BsanEnv, config: TestConfig<'_>) -> Result<(), anyhow::Error> {
     let sysroot_dir = path!(&env.target_dir / "sysroot");
     if !config.keep_sysroot {
-        cmd!(env.sh, "rm -rf {sysroot_dir}").quiet().run()?;
+        cmdq!(env.sh, "rm -rf {sysroot_dir}").run()?;
         // The cached build of the test suite's dependencies goes stale for the
         // same reasons as the sysroot: Cargo does not know to rebuild it when
         // the instrumentation pass changes.
         let dep_cache = path!(&env.target_dir / "tmp" / "bsan_ui");
-        cmd!(env.sh, "rm -rf {dep_cache}").quiet().run()?;
+        cmdq!(env.sh, "rm -rf {dep_cache}").run()?;
     }
     env.sh.set_var("BSAN_SYSROOT", &sysroot_dir);
 
@@ -273,13 +289,17 @@ fn run_tests(env: &mut BsanEnv, config: TestConfig) -> Result<(), anyhow::Error>
         let cargo_bsan = env.build_artifact(CargoBsan, args)?;
 
         // We want release mode to ensure a reasonable level of performance, but
-        // we also want debug assertions enabled, too.
+        // we also want debug assertions enabled, too. We also enable consistency
+        // checks for the wildcard tracking data structure.
         let rust_runtime = env.with_flags("RUSTFLAGS", &["-Cdebug-assertions=on"], |env| {
-            env.build_artifact(BsanRt, args)
+            env.build_artifact(
+                BsanRt,
+                &["--features".to_string(), "expensive-consistency-checks".to_string()],
+            )
         })?;
-        let llvm_runtime = env.build_artifact(CompilerRt, args)?;
+        let llvm_runtime = env.build_artifact(LlvmRt, args)?;
 
-        let pass = env.build_artifact(BsanPass, args)?;
+        let pass = env.build_artifact(LlvmPass, args)?;
         let symbolizer = env.sysroot_binary("llvm-symbolizer");
 
         env_guards.push(env.sh.push_env("BSAN_RT_RUST", &rust_runtime));
@@ -302,6 +322,14 @@ fn run_tests(env: &mut BsanEnv, config: TestConfig) -> Result<(), anyhow::Error>
         }
 
         cmd!(env.sh, "{cargo_bsan} bsan setup").run()?;
+        if config.libcxx {
+            if !path!(&sysroot_dir / "libcxx" / ".installed").exists() {
+                cmd!(env.sh, "{cargo_bsan} bsan setup --build-libcxx").run()?;
+            }
+            // This flag is read by the ui-test harness, and used to
+            // determine if C++ tests should be executed.
+            env_guards.push(env.sh.push_env("BSAN_CXX", "1"));
+        }
         let rustflags = cmd!(env.sh, "{cargo_bsan} bsan setup --print-rustflags").output()?;
         let rustflags = String::from_utf8(rustflags.stdout)?;
 
@@ -311,8 +339,9 @@ fn run_tests(env: &mut BsanEnv, config: TestConfig) -> Result<(), anyhow::Error>
             env_guards.push(env.sh.push_env("BSAN_UNSAFE_DEPS", "1"))
         }
 
-        let add_bless = if config.bless { "--bless" } else { "" };
-        cmd!(env.sh, "cargo test -p bsan --test ui -- {add_bless}").run()?;
+        let add_bless = config.bless.then_some("--bless");
+        let filters = config.filters;
+        cmd!(env.sh, "cargo test -p bsan --test ui -- {add_bless...} {filters...}").run()?;
         Ok(())
     })?;
     Ok(())
@@ -323,14 +352,14 @@ fn run_tests(env: &mut BsanEnv, config: TestConfig) -> Result<(), anyhow::Error>
 pub enum Component {
     CargoBsan,
     BsanRt,
-    CompilerRt,
-    BsanPass,
+    LlvmRt,
+    LlvmPass,
 }
 
 #[macro_export]
 macro_rules! all_components {
     () => {
-        [Component::CargoBsan, Component::BsanRt, Component::CompilerRt, Component::BsanPass]
+        [Component::CargoBsan, Component::BsanRt, Component::LlvmRt, Component::LlvmPass]
     };
 }
 
@@ -341,8 +370,8 @@ impl Deref for Component {
         match self {
             Component::CargoBsan => &CargoBsan,
             Component::BsanRt => &BsanRt,
-            Component::CompilerRt => &CompilerRt,
-            Component::BsanPass => &BsanPass,
+            Component::LlvmRt => &LlvmRt,
+            Component::LlvmPass => &LlvmPass,
         }
     }
 }
@@ -406,11 +435,7 @@ macro_rules! impl_component {
             }
 
             fn install(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
-                if $should_install {
-                    env.install(self.artifact(env), args)
-                } else {
-                    Ok(())
-                }
+                if $should_install { env.install(self.artifact(env), args) } else { Ok(()) }
             }
 
             fn check(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
@@ -422,11 +447,7 @@ macro_rules! impl_component {
             }
 
             fn miri(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
-                if $should_miri {
-                    env.miri(self.artifact(env), args)
-                } else {
-                    Ok(())
-                }
+                if $should_miri { env.miri(self.artifact(env), args) } else { Ok(()) }
             }
         }
     };
@@ -442,28 +463,55 @@ static RT_FLAGS: &[&str] = &[
     "-Crelocation-model=pic",
 ];
 
-struct CompilerRt;
-impl CompilerRt {
+struct LlvmRt;
+impl LlvmRt {
     fn cmake(env: &mut BsanEnv) -> Result<Config> {
-        let output_dir = path!(env.artifact_dir() / "compiler-rt");
+        let output_dir = path!(env.artifact_dir() / "llvm-rt");
         let src_dir = path!(env.toolchain_config.llvm_dir / "compiler-rt");
         let crt_include = path!(src_dir / "include");
         let sanitizer_common = path!(src_dir / "lib");
 
         let llvm_cmake = path!(env.toolchain_config.llvm_dir / "llvm" / "cmake");
         let cmake_common = path!(env.toolchain_config.llvm_dir / "cmake");
+        let hook = path!(env.root_dir / "llvm-rt" / "hook.cmake");
 
-        let mut cfg = env.llvm_cmake(&src_dir, &output_dir, &[crt_include, sanitizer_common])?;
+        // On AArch64, atomics are lowered to calls to "outline" helpers functions, like `__aarch64_swp1_acq`.
+        // These functions are implemented in assembly by Rust's `compiler_builtins`. These used to be declared
+        // as `#[unsafe(naked)]`, which meant that they were only ever declarations and did not have an
+        // instrumentable function body. However, recent changes have removed this attribute (see #1321).
+        // Our runtime calls these functions on aarch64 during its initialization, so if they are instrumented
+        // we will end up in an infinite loop. We need to pass `-mno-outline-atomics` to prevent this.
+        // We could do better to ensure that our runtime becomes a no-op prior to full initialization, but
+        // that would not be sufficient to fix this bug, because we insert shadow memory accesses directly
+        // into the instrumented binary, which will likely segfault in this case.
+        // compiler-rt's CMake doesn't invoke `llvm-config`, so we pass its flags in directly.
+        let llvm_cxxflags = env.llvm_cxxflags()?;
+        let mut extra_cxxflags = vec![llvm_cxxflags.as_str()];
+        if env.toolchain_config.meta.host.starts_with("aarch64") {
+            extra_cxxflags.push("-mno-outline-atomics");
+        }
+        let mut cfg = env.llvm_cmake(
+            &src_dir,
+            &output_dir,
+            &[crt_include, sanitizer_common],
+            &extra_cxxflags,
+        )?;
 
         cfg.define("LLVM_MAIN_SRC_DIR", &env.toolchain_config.llvm_dir);
-        cfg.define("COMPILER_RT_SANITIZERS_TO_BUILD", "bsan");
-        cfg.define("COMPILER_RT_HAS_BSAN", "TRUE");
+        cfg.define("COMPILER_RT_SANITIZERS_TO_BUILD", "");
+        // At the end of the build process, we inject a "hook", adding a deferred
+        // call to build our runtime library.
+        cfg.define("CMAKE_PROJECT_CompilerRT_INCLUDE", hook);
+
         cfg.define("COMPILER_RT_HAS_LLVMTESTINGSUPPORT", "FALSE");
         cfg.define("LLVM_COMMON_CMAKE_UTILS", cmake_common);
         cfg.define("LLVM_CMAKE_DIR", llvm_cmake);
         cfg.define("BSAN_CLANG_FORMAT", env.sysroot_binary("clang-format"));
+        if env.mode() == Mode::Debug {
+            cfg.define("COMPILER_RT_DEBUG", "ON");
+        }
 
-        cfg.build_target(&CompilerRt.artifact(env));
+        cfg.build_target(&LlvmRt.artifact(env));
         Ok(cfg)
     }
 
@@ -479,7 +527,7 @@ impl CompilerRt {
     }
 }
 
-impl Buildable for CompilerRt {
+impl Buildable for LlvmRt {
     fn artifact(&self, env: &BsanEnv) -> String {
         let host = &env.toolchain_config.meta.host;
         let arch = host.split("-").next().unwrap_or_else(|| {
@@ -530,7 +578,7 @@ impl Buildable for BsanRt {
             Ok(env.assert_artifact(&self.artifact(env)))
         })?;
 
-        cmd!(env.sh, "{llvm_objcopy} -w -G __bsan_*").arg(&rust_runtime).quiet().run()?;
+        cmdq!(env.sh, "{llvm_objcopy} -w -G __bsan_*").arg(&rust_runtime).run()?;
 
         Ok(Some(rust_runtime))
     }
@@ -564,20 +612,21 @@ impl Buildable for BsanRt {
     }
 }
 
-struct BsanPass;
+struct LlvmPass;
 
-impl BsanPass {
+impl LlvmPass {
     fn cmake(env: &mut BsanEnv) -> Result<Config> {
-        let source_dir = path!(env.root_dir / "bsan-pass");
-        let output_dir = path!(env.artifact_dir() / "bsan-pass");
-        let mut cfg = env.llvm_cmake(&source_dir, &output_dir, &[])?;
+        let source_dir = path!(env.root_dir / "llvm-pass");
+        let output_dir = path!(env.artifact_dir() / "llvm-pass");
+        let mut cfg = env.llvm_cmake(&source_dir, &output_dir, &[], &[])?;
+        // The pass's CMakeLists.txt invokes `llvm-config --cxxflags` itself.
+        cfg.define("LLVM_CONFIG", env.sysroot_binary("llvm-config"));
         cfg.define("BSAN_CLANG_FORMAT", env.sysroot_binary("clang-format"));
         Ok(cfg)
     }
 
     fn fmt(env: &mut BsanEnv, check: bool) -> Result<()> {
-        let mut cfg = BsanPass::cmake(env)?;
-        cfg.define("BSAN_CLANG_FORMAT", env.sysroot_binary("clang-format"));
+        let mut cfg = LlvmPass::cmake(env)?;
         if check {
             cfg.build_target("clang-format-check");
         } else {
@@ -586,15 +635,27 @@ impl BsanPass {
         cfg.build();
         Ok(())
     }
+
+    fn tidy(env: &mut BsanEnv) -> Result<()> {
+        let mut cfg = LlvmPass::cmake(env)?;
+        cfg.build_target("clang-tidy");
+        cfg.build();
+        Ok(())
+    }
 }
 
-impl Buildable for BsanPass {
-    fn artifact(&self, _env: &BsanEnv) -> String {
+impl Buildable for LlvmPass {
+    fn artifact(&self, env: &BsanEnv) -> String {
+        let Some(llvm_version) = env.toolchain_config.meta.llvm_version.as_ref() else {
+            crate::utils::show_error!(
+                "Unable to resolve the LLVM version of the BorrowSanitizer toolchain."
+            )
+        };
         #[cfg(target_os = "macos")]
-        let artifact = "libbsan_plugin.dylib";
+        let ext = "dylib";
         #[cfg(target_os = "linux")]
-        let artifact = "libbsan_plugin.so";
-        artifact.into()
+        let ext = "so";
+        format!("libbsan-plugin-{}.{ext}", llvm_version.major)
     }
 
     fn doc(&self, _env: &mut BsanEnv, _args: &[String]) -> Result<()> {
@@ -602,7 +663,7 @@ impl Buildable for BsanPass {
     }
 
     fn build(&self, env: &mut BsanEnv, _args: &[String]) -> Result<Option<PathBuf>> {
-        let mut cfg = BsanPass::cmake(env)?;
+        let mut cfg = LlvmPass::cmake(env)?;
         cfg.build_target("bsan_plugin");
         cfg.pic(true);
         let path = cfg.build();

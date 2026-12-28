@@ -1,20 +1,24 @@
-use std::fs::{self, canonicalize, File};
+use std::fs::{self, File, canonicalize};
 use std::io;
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use path_macro::path;
 use rustc_version::VersionMeta;
-use strum::IntoEnumIterator;
-use strum_macros::EnumIter;
-use xshell::{cmd, Cmd, Shell};
+use strum::{EnumIter, IntoEnumIterator};
+use xshell::{Cmd, Shell, cmd};
 use xz2::bufread::XzDecoder;
 
 pub fn show_error_(msg: &impl std::fmt::Display) -> ! {
-    eprintln!("fatal error: {msg}");
+    eprintln!("error: {msg}");
     std::process::exit(1)
 }
+
+macro_rules! cmdq {
+    ($($tt:tt)*) => { cmd!($($tt)*).quiet() };
+}
+pub(crate) use cmdq;
 
 macro_rules! show_error {
     ($($tt:tt)*) => { crate::utils::show_error_(&format_args!($($tt)*)) };
@@ -33,11 +37,7 @@ pub enum PromptResult {
 }
 
 pub fn prompt_user_unless(skip: bool, prompt: &str) -> Result<Option<PromptResult>> {
-    if skip {
-        Ok(Some(PromptResult::Yes))
-    } else {
-        prompt_user(prompt)
-    }
+    if skip { Ok(Some(PromptResult::Yes)) } else { prompt_user(prompt) }
 }
 
 /// Prompt a user for a answer, looping until they enter an accepted input or nothing
@@ -74,6 +74,15 @@ pub fn active_toolchain() -> Result<String> {
     Ok(stdout.split_whitespace().next().context("Could not obtain active Rust toolchain")?.into())
 }
 
+pub fn ensure_active_toolchain() -> Result<String> {
+    active_toolchain().or_else(|_| {
+        let sh = Shell::new()?;
+        sh.change_dir(root_dir()?);
+        cmdq!(sh, "rustup override set nightly").run()?;
+        active_toolchain()
+    })
+}
+
 /// Gets the sysroot of the active toolchain
 pub fn active_sysroot() -> Result<PathBuf> {
     let sh = Shell::new()?;
@@ -91,7 +100,7 @@ pub fn active_libdir() -> Result<PathBuf> {
 }
 
 pub fn version_meta(sh: &Shell, toolchain: &str) -> Result<VersionMeta> {
-    let target_output = cmd!(sh, "rustc +{toolchain} --version --verbose").quiet().read()?;
+    let target_output = cmdq!(sh, "rustc +{toolchain} --version --verbose").read()?;
     rustc_version::version_meta_for(&target_output).map_err(|e| anyhow!("{e}"))
 }
 
@@ -234,7 +243,7 @@ pub fn download_file(
         fs::remove_file(destination)?;
     }
 
-    let mut curl: Cmd<'_> = cmd!(sh, "curl");
+    let mut curl: Cmd<'_> = cmdq!(sh, "curl");
     curl = curl.args([
         // output file
         "--output",
@@ -253,7 +262,7 @@ pub fn download_file(
         curl = curl.arg("--retry-all-errors");
     }
 
-    if curl.quiet().run().is_err() {
+    if curl.run().is_err() {
         if !help_on_error.is_empty() {
             show_error!("{help_on_error}");
         }

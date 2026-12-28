@@ -1,8 +1,6 @@
-//! Implements `cargo bsan setup`.
-//! This was copied directly from cargo-miri, with only small changes
-//! to comments and the names of environment variables.
 use std::env;
 use std::ffi::OsStr;
+use std::hash::{DefaultHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
@@ -15,7 +13,7 @@ use crate::util::*;
 
 const RUST_RT: &str = "libbsan_rt";
 const LLVM_RT: &str = "libclang_rt.bsan";
-const LLVM_PLUGIN: &str = "libbsan_plugin";
+const LLVM_PLUGIN: &str = "libbsan-plugin";
 
 pub struct EnvConfig {
     pub verbose: bool,
@@ -68,20 +66,19 @@ impl Dependencies {
         let ensure_library_var = |var: &str, sysroot: &Sysroot, libname: &str| {
             env::var_os(var).map(|o| o.into()).or_else(|| {
                 let plugin: PathBuf = (*sysroot).join("lib").join(libname).to_path_buf();
-                if plugin.exists() {
-                    Some(plugin)
-                } else {
-                    None
-                }
+                if plugin.exists() { Some(plugin) } else { None }
             })
         };
 
-        let Some(llvm_pass) =
-            ensure_library_var("BSAN_PLUGIN", host_sysroot, &format!("{LLVM_PLUGIN}.so"))
+        let Some(llvm_version) = version.llvm_version.as_ref() else {
+            show_error!("Unable to resolve the LLVM version for the current `rustc`.");
+        };
+        let llvm_pass_name = format!("{LLVM_PLUGIN}-{}.so", llvm_version.major);
+        let Some(llvm_pass) = ensure_library_var("BSAN_PLUGIN", host_sysroot, &llvm_pass_name)
         else {
             show_error!(
-                "failed to locate the BorrowSanitizer LLVM plugin (libbsan_plugin.so) within the host sysroot: {}",
-                    host_sysroot.display()
+                "failed to locate the BorrowSanitizer LLVM plugin ({llvm_pass_name}) within the host sysroot: {}",
+                host_sysroot.display()
             );
         };
 
@@ -170,8 +167,11 @@ pub fn setup_sysroot(
     let only_setup = matches!(subcommand, BsanCommand::Setup);
     let ask_user = !only_setup;
     let print_rustflags = only_setup && has_arg_flag("--print-rustflags");
+    let print_cxxflags = only_setup && has_arg_flag("--print-cxxflags");
+    let print_ldflags = only_setup && has_arg_flag("--print-ldflags");
     let print_sysroot = only_setup && has_arg_flag("--print-sysroot"); // whether we just print the sysroot path
-    let show_setup = only_setup && !print_sysroot && !print_rustflags;
+    let show_setup =
+        only_setup && !print_sysroot && !print_rustflags && !print_cxxflags && !print_ldflags;
 
     if !only_setup && let Some(sysroot) = std::env::var_os("BSAN_SYSROOT") {
         // Skip setup step if BSAN_SYSROOT is explicitly set, *unless* we are `cargo bsan setup`.
@@ -224,12 +224,10 @@ pub fn setup_sysroot(
         None =>
         // No-std heuristic taken from rust/src/bootstrap/config.rs
         // (https://github.com/rust-lang/rust/blob/25b5af1b3a0b9e2c0c57b223b2d0e3e203869b2c/src/bootstrap/config.rs#L549-L555).
-        {
             target.contains("-none")
                 || target.contains("nvptx")
                 || target.contains("switch")
-                || target.contains("-uefi")
-        }
+                || target.contains("-uefi"),
         Some(val) => val != "0",
     };
     let sysroot_config = if no_std {
@@ -282,8 +280,16 @@ pub fn setup_sysroot(
     // But keep the overflow checks, they are cheap. This completely overwrites flags
     // the user might have set, which is consistent with normal `cargo build` that does
     // not apply `RUSTFLAGS` to the sysroot either.
-    let rustflags =
-        &["-Cdebug-assertions=off", "-Coverflow-checks=on", "-Cdebuginfo=2", "-Cembed-bitcode"];
+    let mut rustflags: Vec<String> =
+        ["-Cdebug-assertions=off", "-Coverflow-checks=on", "-Cdebuginfo=2", "-Cembed-bitcode"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+    // A cached sysroot is only rebuilt when its sources, its flags, or rustc change. The
+    // instrumentation pass is none of these, so we make its contents part of the flags.
+    // Otherwise, a sysroot instrumented by an older pass would be reused with a newer runtime.
+    rustflags.push(format!("--cfg=bsan_pass=\"{:016x}\"", hash_file(&deps.llvm_pass)));
+    rustflags.push("--check-cfg=cfg(bsan_pass,values(any()))".into());
 
     let mut after_build_output = String::new(); // what should be printed when the build is done.
     let notify = || {
@@ -318,14 +324,13 @@ pub fn setup_sysroot(
         .build_from_source(&rust_src);
 
     match status {
-        Ok(SysrootStatus::AlreadyCached) => {
+        Ok(SysrootStatus::AlreadyCached) =>
             if !env.quiet && show_setup {
                 eprintln!(
                     "A sysroot for BorrowSanitizer is already available in `{}`.",
                     sysroot_dir.display()
                 );
-            }
-        }
+            },
         Ok(SysrootStatus::SysrootBuilt) => {
             // Print what `notify` prepared.
             eprint!("{after_build_output}");
@@ -339,4 +344,14 @@ pub fn setup_sysroot(
     }
 
     unsafe { env::set_var("BSAN_SYSROOT", sysroot_dir.as_os_str()) }
+}
+
+/// Hashes the contents of the given file.
+fn hash_file(path: &Path) -> u64 {
+    let contents = std::fs::read(path).unwrap_or_else(|err| {
+        show_error!("failed to read `{}`: {err}", path.display());
+    });
+    let mut hasher = DefaultHasher::new();
+    hasher.write(&contents);
+    hasher.finish()
 }

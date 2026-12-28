@@ -22,13 +22,13 @@ use smallvec::SmallVec;
 
 use super::data_structures::{DedupRangeMap, UniIndex, UniKeyMap, UniValMap};
 use super::diagnostics::{
-    no_valid_exposed_references_error, AccessCause, DiagnosticInfo, ErrorNode, NodeDebugInfo,
-    TbError, TransitionError,
+    AccessCause, DiagnosticInfo, ErrorNode, NodeDebugInfo, TbError, TransitionError,
+    no_valid_exposed_references_error,
 };
 use super::foreign_access_skipping::IdempotentForeignAccess;
 use super::perms::{AccessKind, PermTransition, Permission};
 use super::refcount::RefCount;
-use super::tree_visitor::{ChildrenVisitMode, ContinueTraversal, NodeAppArgs, TreeVisitor};
+use super::tree_visitor::{ContinueTraversal, NodeAppArgs, TreeVisitor, VisitMode};
 use super::wildcard::{ExposedCache, WildcardAccessLevel};
 use crate::errors::UBResult;
 use crate::helpers::{AllocRange, Size};
@@ -123,6 +123,8 @@ pub struct EagerTree {
     /// duplicates. Lets [`Self::remove_useless_children`] revisit them without scanning every
     /// node.
     pub(super) dead_persisting: SmallVec<[BorTag; 2]>,
+    /// The number of nodes in the tree that are protected.
+    pub(super) num_protected: u32,
 }
 
 /// A tree that is lazily initialized: starts as `Uninit` (storing only the root tag, size, and
@@ -138,7 +140,7 @@ pub enum LazyTree {
 
 impl LazyTree {
     pub fn new(root_tag: BorTag, size: Size, span: Span) -> Self {
-        LazyTree::Uninit { root_tag, size, span, refcount: RefCount::new() }
+        LazyTree::Uninit { root_tag, size, span, refcount: RefCount::default() }
     }
 
     /// Forces the tree into the `Init` state, constructing the underlying `Tree` if needed.
@@ -146,7 +148,7 @@ impl LazyTree {
         if let LazyTree::Uninit { root_tag, size, span, refcount } = self {
             let mut tree = EagerTree::new(*root_tag, *size, *span);
             let root_idx = tree.tag_mapping.get(root_tag).unwrap();
-            tree.nodes.get_mut(root_idx).unwrap().refcount = refcount.clone();
+            tree.nodes.get_mut(root_idx).unwrap().refcount = *refcount;
             *self = LazyTree::Init(tree);
         }
     }
@@ -200,7 +202,7 @@ impl Node {
 
 /// Counts the tree nodes visited during a single access. When dropped,
 /// the total is added to this thread's `__bsan_visits_since_gc`, which
-/// the llvm-wrapper runtime uses to decide when to request a GC.
+/// the `llvm-rt` runtime uses to decide when to request a GC.
 #[derive(Debug, Default)]
 pub struct VisitCounter(Cell<u32>);
 
@@ -293,8 +295,7 @@ impl LocationState {
         let transition = self.perform_access(access_kind, relatedness, protected)?;
         if !transition.is_noop() {
             let node = nodes.get_mut(idx).unwrap();
-
-            if global_ctx.flags.node_debug_info {
+            if global_ctx.flags.node_debug_info && !diagnostics.skip {
                 // Record the event as part of the history.
                 node.debug_info
                     .history
@@ -466,7 +467,7 @@ impl EagerTree {
                     default_initial_idempotent_foreign_access: IdempotentForeignAccess::None,
                     is_exposed: false,
                     protector_kind: None,
-                    refcount: RefCount::new(),
+                    refcount: RefCount::default(),
                     debug_info,
                 },
             );
@@ -494,6 +495,7 @@ impl EagerTree {
             locations,
             tag_mapping,
             dead_persisting: SmallVec::default(),
+            num_protected: 0,
         }
     }
 
@@ -621,6 +623,9 @@ impl EagerTree {
             loc.exposed_cache.remove(this);
         }
         self.tag_mapping.remove(&node.tag);
+        if node.protector_kind.is_some() {
+            self.num_protected -= 1;
+        }
     }
 
     /// Removes from the tree the nodes for the given *dead* tags, wherever
@@ -797,7 +802,7 @@ impl LocationTree {
         nodes: &mut UniValMap<Node>,
         access_source: Option<UniIndex>,
         access_kind: AccessKind,
-        visit_children: ChildrenVisitMode,
+        visit_children: VisitMode,
         diagnostics: &DiagnosticInfo,
         min_exposed_child: Option<BorTag>,
         visits: &mut u32,
@@ -814,8 +819,8 @@ impl LocationTree {
             )?)
         } else {
             // `SkipChildrenOfAccessed` only gets set on protector release, which only
-            // occurs on a known node.
-            assert!(matches!(visit_children, ChildrenVisitMode::VisitChildrenOfAccessed));
+            // occurs on a known node
+            assert!(!matches!(visit_children, VisitMode::SkipChildrenOfAccessed));
             None
         };
 
@@ -830,7 +835,7 @@ impl LocationTree {
             // than the child tag this means we only need to skip subtrees with a root tag larger
             // than `min_exposed_child`. Once we find such a root, we can leave the loop because roots
             // are sorted by tag.
-            if matches!(visit_children, ChildrenVisitMode::SkipChildrenOfAccessed)
+            if matches!(visit_children, VisitMode::SkipChildrenOfAccessed)
                 && let Some(min_exposed_child) = min_exposed_child
                 && tag > min_exposed_child
             {
@@ -877,7 +882,7 @@ impl LocationTree {
         access_source: UniIndex,
         nodes: &mut UniValMap<Node>,
         access_kind: AccessKind,
-        visit_children: ChildrenVisitMode,
+        visit_children: VisitMode,
         diagnostics: &DiagnosticInfo,
         visits: &mut u32,
     ) -> UBResult<UniIndex> {
@@ -933,12 +938,18 @@ impl LocationTree {
 
         let visitor = TreeVisitor { nodes, data: self };
         let result = match visit_children {
-            ChildrenVisitMode::VisitChildrenOfAccessed => visitor
-                .traverse_this_parents_children_other(access_source, node_skipper, node_app)
-                .map_err(|e| e.into()),
-            ChildrenVisitMode::SkipChildrenOfAccessed => visitor
-                .traverse_nonchildren(access_source, node_skipper, node_app)
-                .map_err(|e| e.into()),
+            VisitMode::OnlyVisitDirectAncestors =>
+                visitor
+                    .traverse_direct_ancestors(access_source, node_skipper, node_app)
+                    .map_err(|e| e.into()),
+            VisitMode::VisitChildrenOfAccessed =>
+                visitor
+                    .traverse_this_parents_children_other(access_source, node_skipper, node_app)
+                    .map_err(|e| e.into()),
+            VisitMode::SkipChildrenOfAccessed =>
+                visitor
+                    .traverse_nonchildren(access_source, node_skipper, node_app)
+                    .map_err(|e| e.into()),
         };
         *visits = visits.saturating_add(visit_count);
         result
@@ -1091,8 +1102,8 @@ pub trait Tree: Clone {
     fn get_protector_kind(&self, tag: BorTag) -> Option<ProtectorKind>;
     fn contains_tag(&self, tag: BorTag) -> bool;
     fn node_count(&self) -> usize;
-    fn increment(&self, tag: BorTag) -> bool;
-    fn decrement(&self, tag: BorTag) -> bool;
+    fn increment(&mut self, tag: BorTag) -> bool;
+    fn decrement(&mut self, tag: BorTag) -> bool;
     fn size(&self) -> Size;
     fn new_child(
         &mut self,
@@ -1118,7 +1129,6 @@ pub trait Tree: Clone {
     fn dealloc(
         &mut self,
         global_ctx: &GlobalCtx,
-
         tag: BorTag,
         access_range: AllocRange,
         alloc_id: AllocId,
@@ -1176,7 +1186,6 @@ impl Tree for LazyTree {
     fn perform_access(
         &mut self,
         global_ctx: &GlobalCtx,
-
         tag: BorTag,
         access_range: AllocRange,
         access_kind: AccessKind,
@@ -1187,16 +1196,17 @@ impl Tree for LazyTree {
     ) -> UBResult<()> {
         match self {
             LazyTree::Uninit { .. } => Ok(()),
-            LazyTree::Init(tree) => tree.perform_access(
-                global_ctx,
-                tag,
-                access_range,
-                access_kind,
-                access_cause,
-                alloc_id,
-                span,
-                visits_since_gc,
-            ),
+            LazyTree::Init(tree) =>
+                tree.perform_access(
+                    global_ctx,
+                    tag,
+                    access_range,
+                    access_kind,
+                    access_cause,
+                    alloc_id,
+                    span,
+                    visits_since_gc,
+                ),
         }
     }
     fn dealloc(
@@ -1210,9 +1220,8 @@ impl Tree for LazyTree {
     ) -> UBResult<()> {
         match self {
             LazyTree::Uninit { .. } => Ok(()),
-            LazyTree::Init(tree) => {
-                tree.dealloc(global_ctx, tag, access_range, alloc_id, span, visits_since_gc)
-            }
+            LazyTree::Init(tree) =>
+                tree.dealloc(global_ctx, tag, access_range, alloc_id, span, visits_since_gc),
         }
     }
     fn perform_protector_end_access(
@@ -1226,9 +1235,8 @@ impl Tree for LazyTree {
     ) -> UBResult<()> {
         match self {
             LazyTree::Uninit { .. } => Ok(()),
-            LazyTree::Init(tree) => {
-                tree.perform_protector_end_access(global_ctx, tag, alloc_id, span, visits_since_gc)
-            }
+            LazyTree::Init(tree) =>
+                tree.perform_protector_end_access(global_ctx, tag, alloc_id, span, visits_since_gc),
         }
     }
     fn expose_tag(&mut self, tag: BorTag, protected: bool) {
@@ -1248,28 +1256,25 @@ impl Tree for LazyTree {
             }
         }
     }
-    fn increment(&self, tag: BorTag) -> bool {
+    fn increment(&mut self, tag: BorTag) -> bool {
         match self {
-            LazyTree::Uninit { root_tag, refcount, .. } => {
+            LazyTree::Uninit { root_tag, refcount, .. } =>
                 if *root_tag == tag {
-                    // Safety: the tree is locked when this operation occurs.
-                    unsafe { refcount.increment_nonatomic() }
+                    refcount.increment()
                 } else {
                     false
-                }
-            }
+                },
             LazyTree::Init(tree) => tree.increment(tag),
         }
     }
-    fn decrement(&self, tag: BorTag) -> bool {
+    fn decrement(&mut self, tag: BorTag) -> bool {
         match self {
-            LazyTree::Uninit { root_tag, refcount, .. } => {
+            LazyTree::Uninit { root_tag, refcount, .. } =>
                 if *root_tag == tag {
-                    refcount.decrement_nonatomic()
+                    refcount.decrement()
                 } else {
                     false
-                }
-            }
+                },
             LazyTree::Init(tree) => tree.decrement(tag),
         }
     }
@@ -1327,7 +1332,7 @@ impl Tree for EagerTree {
                 default_initial_idempotent_foreign_access: default_strongest_idempotent,
                 is_exposed: false,
                 protector_kind: protector,
-                refcount: RefCount::new(),
+                refcount: RefCount::default(),
                 debug_info: NodeDebugInfo::new(new_tag, outside_perm, span),
             },
         );
@@ -1338,6 +1343,9 @@ impl Tree for EagerTree {
             self.roots.push(idx);
         }
 
+        if protected {
+            self.num_protected += 1;
+        }
         let mut min_sifa = default_strongest_idempotent;
         for (Range { start, end }, &perm) in
             inside_perms.iter(Size::from_bytes(0), inside_perms.size())
@@ -1375,8 +1383,8 @@ impl Tree for EagerTree {
         visits_since_gc: &Cell<u32>,
     ) -> UBResult<()> {
         #[cfg(feature = "expensive-consistency-checks")]
-        if self.roots.len() > 1 || matches!(prov, ProvenanceExtra::Wildcard) {
-            self.verify_wildcard_consistency(global);
+        if self.roots.len() > 1 || matches!(tag, BorTag::WILDCARD) && global_ctx.flags.wildcard {
+            self.verify_wildcard_consistency();
         }
 
         let source_idx =
@@ -1385,6 +1393,15 @@ impl Tree for EagerTree {
         // `visits_since_gc` is only written once per access.
         let mut visits: u32 = 0;
 
+        let skip = matches!(access_cause, AccessCause::Dealloc) && self.num_protected == 0;
+
+        let visit_mode = if self.num_protected == 0 && matches!(access_cause, AccessCause::Dealloc)
+        {
+            VisitMode::OnlyVisitDirectAncestors
+        } else {
+            VisitMode::VisitChildrenOfAccessed
+        };
+
         for (loc_range, loc) in self.locations.iter_mut(access_range.start, access_range.size) {
             let diagnostics = DiagnosticInfo {
                 access_cause,
@@ -1392,14 +1409,16 @@ impl Tree for EagerTree {
                 alloc_id,
                 span,
                 transition_range: loc_range,
+                skip,
             };
+
             loc.perform_access(
                 global_ctx,
                 self.roots.iter().copied(),
                 &mut self.nodes,
                 source_idx,
                 access_kind,
-                ChildrenVisitMode::VisitChildrenOfAccessed,
+                visit_mode,
                 &diagnostics,
                 /* min_exposed_child */ None,
                 &mut visits,
@@ -1428,6 +1447,13 @@ impl Tree for EagerTree {
             visits_since_gc,
         )?;
 
+        // If the access succeeds, then only protected nodes
+        // can trigger undefined behavior on deallocation. If the
+        // tree has no protectors, then we can return immediately.
+        if self.num_protected == 0 {
+            return Ok(());
+        }
+
         let start_idx =
             if tag == BorTag::WILDCARD { None } else { Some(self.tag_mapping.get(&tag).unwrap()) };
 
@@ -1438,6 +1464,7 @@ impl Tree for EagerTree {
                 transition_range: loc_range,
                 access_range: Some(access_range),
                 access_cause: AccessCause::Dealloc,
+                skip: false,
             };
             let mut check_tree = |idx| {
                 TreeVisitor { nodes: &mut self.nodes, data: loc }
@@ -1481,6 +1508,7 @@ impl Tree for EagerTree {
         }
         Ok(())
     }
+
     fn perform_protector_end_access(
         &mut self,
         global_ctx: &GlobalCtx,
@@ -1490,11 +1518,22 @@ impl Tree for EagerTree {
         visits_since_gc: &Cell<u32>,
     ) -> UBResult<()> {
         #[cfg(feature = "expensive-consistency-checks")]
-        if self.roots.len() > 1 {
-            self.verify_wildcard_consistency(global);
+        if self.roots.len() > 1 || matches!(tag, BorTag::WILDCARD) && global_ctx.flags.wildcard {
+            self.verify_wildcard_consistency();
         }
 
-        let source_idx = self.tag_mapping.get(&tag).unwrap();
+        let source_idx: UniIndex = self.tag_mapping.get(&tag).unwrap();
+
+        // It's actually possible for a node to reach this state without being
+        // protected. If we have a ZST reference that's out-of-bounds, then we
+        // will skip its function-entry retag, but we will store its provenance
+        // to a statically allocated "protected provenance" slot. We apply
+        // protector end accesses to every value in these slots, regardless of
+        // whether the function-entry retag succeeded.
+        let node = self.nodes.get(source_idx).unwrap();
+        if node.protector_kind.is_none() {
+            return Ok(());
+        }
 
         let min_exposed_child = if self.roots.len() > 1 {
             LocationTree::get_min_exposed_child(source_idx, &self.nodes)
@@ -1507,12 +1546,14 @@ impl Tree for EagerTree {
                 && let Some(access_kind) = p.permission.protector_end_access()
                 && p.accessed
             {
+                let access_cause = AccessCause::FnExit(access_kind);
                 let diagnostics = DiagnosticInfo {
-                    access_cause: AccessCause::FnExit(access_kind),
+                    access_cause,
                     access_range: None,
                     alloc_id,
                     span,
                     transition_range: loc_range,
+                    skip: false,
                 };
                 loc.perform_access(
                     global_ctx,
@@ -1520,7 +1561,7 @@ impl Tree for EagerTree {
                     &mut self.nodes,
                     Some(source_idx),
                     access_kind,
-                    ChildrenVisitMode::SkipChildrenOfAccessed,
+                    VisitMode::SkipChildrenOfAccessed,
                     &diagnostics,
                     min_exposed_child,
                     &mut visits,
@@ -1533,10 +1574,9 @@ impl Tree for EagerTree {
         // the protector was active may be permitted again.
         self.update_exposure_for_protector_release(tag);
 
-        // Remove the protector from the node.
         let node = self.nodes.get_mut(source_idx).unwrap();
         node.protector_kind = None;
-
+        self.num_protected -= 1;
         Ok(())
     }
 
@@ -1577,20 +1617,18 @@ impl Tree for EagerTree {
         self.locations.merge_adjacent_thorough();
         self.roots.is_empty()
     }
-    fn increment(&self, tag: BorTag) -> bool {
+    fn increment(&mut self, tag: BorTag) -> bool {
         self.tag_mapping
             .get(&tag)
-            .and_then(|idx| self.nodes.get(idx))
-            // Safety: the tree is locked when this operation occurs.
-            .map(|node| unsafe { node.refcount.increment_nonatomic() })
+            .and_then(|idx| self.nodes.get_mut(idx))
+            .map(|node| node.refcount.increment())
             .unwrap_or(false)
     }
-    fn decrement(&self, tag: BorTag) -> bool {
+    fn decrement(&mut self, tag: BorTag) -> bool {
         self.tag_mapping
             .get(&tag)
-            .and_then(|idx| self.nodes.get(idx))
-            // Safety: the tree is locked when this operation occurs.
-            .map(|node| node.refcount.decrement_nonatomic())
+            .and_then(|idx| self.nodes.get_mut(idx))
+            .map(|node| node.refcount.decrement())
             .unwrap_or(false)
     }
 

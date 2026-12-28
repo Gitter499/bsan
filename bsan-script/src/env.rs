@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use path_macro::path;
 use serde::{Deserialize, Serialize};
-use xshell::{cmd, Cmd, Shell};
+use xshell::{Cmd, Shell, cmd};
 
 use crate::commands::Buildable;
 use crate::setup::ToolchainConfig;
-use crate::utils::{active_libdir, active_sysroot, active_toolchain, show_error};
-use crate::{setup, utils, TOOLCHAIN_NAME};
+use crate::utils::{active_libdir, active_sysroot, cmdq, show_error};
+use crate::{TOOLCHAIN_NAME, setup, utils};
 
 #[allow(dead_code)]
 pub struct BsanEnv {
@@ -46,11 +46,7 @@ pub enum Mode {
 
 impl Mode {
     pub fn release(release: bool) -> Self {
-        if release {
-            Mode::Release
-        } else {
-            Mode::Debug
-        }
+        if release { Mode::Release } else { Mode::Debug }
     }
 
     fn opt_level(&self) -> u32 {
@@ -84,6 +80,9 @@ impl Mode {
 
 #[derive(Serialize, Deserialize)]
 pub struct BsanConfig {
+    #[serde(skip)]
+    pub source: String,
+    pub url: String,
     pub rust_sha: String,
     pub llvm_sha: String,
 }
@@ -91,8 +90,13 @@ pub struct BsanConfig {
 impl BsanConfig {
     fn from_file(path: &Path) -> Result<BsanConfig> {
         let contents: String = std::fs::read_to_string(path)?;
-        let contents: BsanConfig = toml::from_str(&contents)?;
-        Ok(contents)
+        let mut contents: toml::Table = toml::from_str(&contents)?;
+        let source =
+            contents.get("source").and_then(|s| s.as_str()).unwrap_or_default().to_string();
+        let Some(toolchain) = contents.remove(&source) else {
+            show_error!("`config.toml` does not have a table for `source = \"{source}\"`.");
+        };
+        Ok(BsanConfig { source, ..toolchain.try_into()? })
     }
 }
 
@@ -105,7 +109,8 @@ impl BsanEnv {
     ) -> Result<Self> {
         let sh = Shell::new()?;
         let root_dir = utils::root_dir()?;
-        let host = utils::version_meta(&sh, &active_toolchain()?)?;
+        let active_toolchain = utils::ensure_active_toolchain()?;
+        let host = utils::version_meta(&sh, &active_toolchain)?;
 
         let deps_dir = toolchain_dir.unwrap_or_else(|| {
             let sysroot = active_sysroot().unwrap();
@@ -125,6 +130,7 @@ impl BsanEnv {
 
         let toolchain_config = setup::setup_toolchain(
             &sh,
+            &active_toolchain,
             &host,
             &mut config,
             &deps_dir,
@@ -208,6 +214,10 @@ impl BsanEnv {
         Ok(result)
     }
 
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
     pub fn in_mode<F, T>(&mut self, m: Mode, f: F) -> Result<T>
     where
         F: Fn(&mut BsanEnv) -> Result<T>,
@@ -246,12 +256,8 @@ impl BsanEnv {
     }
 
     fn cargo_cmd_base(&self, cmd: &str) -> Cmd<'_> {
-        let cmd = cmd!(self.sh, "cargo +{TOOLCHAIN_NAME} {cmd}").quiet();
-        if self.quiet {
-            cmd.arg("--quiet")
-        } else {
-            cmd
-        }
+        let cmd = cmdq!(self.sh, "cargo +{TOOLCHAIN_NAME} {cmd}");
+        if self.quiet { cmd.arg("--quiet") } else { cmd }
     }
 
     pub fn host_binary(&self, binary_name: &str) -> PathBuf {
@@ -368,7 +374,7 @@ impl BsanEnv {
     }
 
     pub fn cc_cmd(&self) -> Cmd<'_> {
-        cmd!(self.sh, "cc").quiet()
+        cmdq!(self.sh, "cc")
     }
 
     pub fn cc(&self) -> cc::Build {
@@ -389,18 +395,15 @@ impl BsanEnv {
         path: &Path,
         out_dir: &Path,
         include_dirs: &[PathBuf],
+        extra_cxxflags: &[&str],
     ) -> Result<cmake::Config> {
-        let llvm_config = self.sysroot_binary("llvm-config");
-        let cxxflags = cmd!(self.sh, "{llvm_config}").arg("--cxxflags").output()?.stdout;
-        let cxxflags: String = String::from_utf8(cxxflags)?;
-
         let includes = include_dirs
             .iter()
             .map(|dir| format!("-I{}", dir.display()))
             .collect::<Vec<_>>()
             .join(" ");
 
-        let cxxflags = format!("{} {}", includes, cxxflags.trim());
+        let cxxflags = format!("{} {}", includes, extra_cxxflags.join(" "));
         let mut cfg = cmake::Config::new(path);
         cfg.profile(self.mode.profile());
         cfg.target(&self.toolchain_config.meta.host);
@@ -408,8 +411,16 @@ impl BsanEnv {
         cfg.out_dir(out_dir);
         cfg.generator("Ninja");
         cfg.define("CMAKE_CXX_FLAGS", cxxflags.trim());
+        cfg.define("LLVM_CONFIG_PATH", self.sysroot_binary("llvm-config"));
 
         Ok(cfg)
+    }
+
+    /// The output of `llvm-config --cxxflags` from our toolchain's sysroot.
+    pub fn llvm_cxxflags(&self) -> Result<String> {
+        let llvm_config = self.sysroot_binary("llvm-config");
+        let cxxflags = cmd!(self.sh, "{llvm_config}").arg("--cxxflags").output()?.stdout;
+        Ok(String::from_utf8(cxxflags)?.trim().to_string())
     }
 
     pub fn install(

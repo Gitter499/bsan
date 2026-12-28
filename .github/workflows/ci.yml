@@ -4,9 +4,9 @@ permissions:
   packages: read
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "experimental" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "experimental" ]
   schedule:
     - cron: '0 0 * * *'
   workflow_dispatch: 
@@ -24,13 +24,13 @@ jobs:
             os: ubuntu-latest
     runs-on: '${{ matrix.config.os }}'
     container:
-      image: ghcr.io/borrowsanitizer/bsan:latest
+      image: ghcr.io/borrowsanitizer/bsan:${{ (github.base_ref || github.ref_name) == 'experimental' && 'experimental' || 'latest' }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.github_token }}
     name: '${{ matrix.config.target }}'
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@v7.0.1
       with:
         persist-credentials: false
     - name: Setup dependencies

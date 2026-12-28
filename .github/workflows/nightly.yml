@@ -97,7 +97,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
             sparse-checkout: bsan-script/etc/build-clang.sh
             sparse-checkout-cone-mode: false
@@ -114,7 +114,7 @@ jobs:
             ${{ needs.init.outputs.tag }}
 
       - name: Upload
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ needs.init.outputs.tag }}-${{ matrix.config.target }}
           path: ${{ needs.init.outputs.tag }}-${{ matrix.config.target }}.tar.xz
@@ -130,7 +130,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           pattern: ${{ needs.init.outputs.tag }}-*
           merge-multiple: true
@@ -182,14 +182,14 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - name: Update config.toml
         run: |
           set -euo pipefail
-          {
-            echo "rust_sha = \"${{ needs.init.outputs.rust_sha }}\""
-            echo "llvm_sha = \"${{ needs.init.outputs.llvm_sha }}\""
-          } > config.toml
+          sed -i -E '/^\[nightly\]/,/^\[/ {
+            s/^(rust_sha = ).*/\1"${{ needs.init.outputs.rust_sha }}"/
+            s/^(llvm_sha = ).*/\1"${{ needs.init.outputs.llvm_sha }}"/
+          }' config.toml
       - name: Open PR
         run: |
           set -euo pipefail

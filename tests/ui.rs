@@ -19,7 +19,7 @@ use ui_test::{CommandBuilder, Config, Match};
 
 mod fix_utils;
 
-use fix_utils::{kill_descendants, FixEmitter, FixResult};
+use fix_utils::{FixEmitter, FixResult, kill_descendants};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -36,6 +36,8 @@ pub fn flagsplit(flags: &str) -> Vec<String> {
 }
 
 struct WithDependencies {
+    /// The crate whose dependencies are made available to each test.
+    manifest: &'static str,
     bless: bool,
 }
 
@@ -44,6 +46,7 @@ fn bsan_config(
     path: &str,
     mode: Mode,
     with_dependencies: Option<WithDependencies>,
+    extra_stderr_filters: &[(Match, &'static [u8])],
 ) -> Config {
     // The BorrowSanitizer driver is rustc-like, so we create a default builder for rustc and modify it
     let mut program = CommandBuilder::rustc();
@@ -71,14 +74,17 @@ fn bsan_config(
     config.comment_defaults.base().require_annotations =
         Spanned::dummy(matches!(mode, Mode::Fail)).into();
 
-    config.comment_defaults.base().normalize_stderr =
-        stderr_filters().iter().map(|(m, p)| (m.clone(), p.to_vec())).collect();
+    config.comment_defaults.base().normalize_stderr = extra_stderr_filters
+        .iter()
+        .chain(stderr_filters())
+        .map(|(m, p)| (m.clone(), p.to_vec()))
+        .collect();
     config.comment_defaults.base().normalize_stdout =
         stdout_filters().iter().map(|(m, p)| (m.clone(), p.to_vec())).collect();
 
     config.comment_defaults.base().add_custom("edition", Edition("2021".into()));
 
-    if let Some(WithDependencies { bless }) = with_dependencies {
+    if let Some(WithDependencies { manifest, bless }) = with_dependencies {
         config.comment_defaults.base().set_custom(
             "dependencies",
             DependencyBuilder {
@@ -97,7 +103,7 @@ fn bsan_config(
                     ],
                     ..CommandBuilder::cargo()
                 },
-                crate_manifest_path: Path::new("tests/deps").join("Cargo.toml"),
+                crate_manifest_path: Path::new(manifest).join("Cargo.toml"),
                 build_std: None,
                 bless_lockfile: bless,
             },
@@ -110,7 +116,7 @@ fn run_tests(
     mode: Mode,
     path: &str,
     target: &VersionMeta,
-    with_dependencies: bool,
+    with_dependencies: Dependencies,
     tmpdir: &Path,
     fix_mode: bool,
 ) -> Result<FixResult> {
@@ -118,9 +124,16 @@ fn run_tests(
     let mut args = ui_test::Args::test()?;
     args.bless |= env::var_os("RUSTC_BLESS").is_some_and(|v| v != "0");
 
-    let with_dependencies = with_dependencies.then_some(WithDependencies { bless: args.bless });
+    let (with_dependencies, extra_stderr_filters) = match with_dependencies {
+        WithDependencies => (Some("tests/deps"), &[][..]),
+        WithCxxDependencies => (Some("tests/cxx/deps"), cxx_stderr_filters()),
+        WithCDependencies => (Some("tests/c/deps"), cxx_stderr_filters()),
+        WithoutDependencies => (None, &[][..]),
+    };
+    let with_dependencies =
+        with_dependencies.map(|manifest| WithDependencies { manifest, bless: args.bless });
 
-    let mut config = bsan_config(target, path, mode, with_dependencies);
+    let mut config = bsan_config(target, path, mode, with_dependencies, extra_stderr_filters);
     config.with_args(&args);
     config.bless_command = Some("./xb test --bless".into());
 
@@ -129,14 +142,10 @@ fn run_tests(
     // If a test ICEs, we want to see a backtrace.
     config.program.envs.push(("RUST_BACKTRACE".into(), Some("1".into())));
 
-    let default_options = [
-        ("stacktrace_max_len", "3"),
-        ("wildcard", "1"),
-        ("node_debug_info", "1"),
-        ("dump_registers", "0"),
-    ]
-    .map(|(key, val)| format!("{key}={val}"))
-    .join(",");
+    let default_options =
+        [("stacktrace_max_len", "3"), ("node_debug_info", "1"), ("dump_registers", "0")]
+            .map(|(key, val)| format!("{key}={val}"))
+            .join(",");
 
     config.program.envs.push(("BSAN_OPTIONS".into(), Some(default_options.into())));
     config
@@ -166,17 +175,19 @@ fn run_tests(
         let root_pid = unsafe { libc::getpid() };
         let finished_guard = Arc::clone(&finished);
         let last_progress_guard = Arc::clone(&last_progress);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(TIMEOUT);
-            if finished_guard.load(Ordering::SeqCst) {
-                return;
-            }
-            let elapsed = start.elapsed().as_secs();
-            let last = last_progress_guard.load(Ordering::SeqCst);
-            if elapsed.saturating_sub(last) >= TIMEOUT.as_secs() {
-                abort_check.abort();
-                kill_descendants(root_pid);
-                return;
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(TIMEOUT);
+                if finished_guard.load(Ordering::SeqCst) {
+                    return;
+                }
+                let elapsed = start.elapsed().as_secs();
+                let last = last_progress_guard.load(Ordering::SeqCst);
+                if elapsed.saturating_sub(last) >= TIMEOUT.as_secs() {
+                    abort_check.abort();
+                    kill_descendants(root_pid);
+                    return;
+                }
             }
         });
 
@@ -305,9 +316,31 @@ regexes! {
     r"::h[0-9a-f]{16}\b" => "::HASH",
 }
 
+regexes! {
+    // These are applied before `stderr_filters` to the tests that are partially written in C++.
+    cxx_stderr_filters:
+    // erase line and column info, but keep the extension, so that a test's
+    // C++ sources can be told apart from its Rust sources.
+    r"\.(cpp|h):[0-9]+:[0-9]+(: [0-9]+:[0-9]+)?" => ".$1:LL:CC",
+    // erase paths into libc++, which is built in a temporary directory
+    // from the sources in the toolchain and then installed into the sysroot.
+    r"[^ \n`]*/include/c\+\+/v1/"  => "LIBCXX/include/",
+    r"[^ \n`]*/libcxx/include/"    => "LIBCXX/include/",
+    r"[^ \n`]*/(libcxx|libcxxabi|libunwind)/src/" => "LIBCXX/$1/src/",
+    // not every libc++ header has an extension
+    r"(LIBCXX/[^ \n:]+):[0-9]+:[0-9]+" => "$1:LL:CC",
+    // erase libc++'s ABI tag, which encodes its version
+    r"\[abi:[a-z0-9]+\]"            => "[abi:TAG]",
+}
+
 #[allow(unused)]
 enum Dependencies {
+    /// The crates in `tests/deps`.
     WithDependencies,
+    /// The C sources of the tests in `tests/c`.
+    WithCDependencies,
+    /// The C++ sources of the tests in `tests/cxx`.
+    WithCxxDependencies,
     WithoutDependencies,
 }
 
@@ -324,10 +357,6 @@ fn ui(
     let msg = format!("## Running ui tests in {path} for {}", target.host);
     eprintln!("{}", msg.green().bold());
 
-    let with_dependencies = match with_dependencies {
-        WithDependencies => true,
-        WithoutDependencies => false,
-    };
     run_tests(mode, path, target, with_dependencies, tmpdir, fix_mode)
         .with_context(|| format!("ui tests in {path} for {} failed", target.host))
 }
@@ -417,16 +446,84 @@ fn main() -> Result<()> {
     let target = get_version_info();
     let tmpdir = tempfile::Builder::new().prefix("bsan-uitest-").tempdir()?;
 
-    ui(Mode::Pass, "tests/pass", &target, WithoutDependencies, tmpdir.path(), false)?;
-    ui(Mode::Pass, "tests/miri-tests/pass", &target, WithoutDependencies, tmpdir.path(), false)?;
+    // Filters are positional arguments to the test harness (e.g. `tests/fail-dep/` or `qsort`).
+    // `ui_test` applies them to each file, but we also use them to skip entire suites that
+    // contain no matching tests, so that we don't build their dependencies needlessly.
+    let args = ui_test::Args::test()?;
+    let filters = Filters { files: args.filters, skip: args.skip, exact: args.exact };
+    let unsafe_deps = env::var("BSAN_UNSAFE_DEPS").is_ok();
+    let cxx = env::var("BSAN_CXX").is_ok();
 
-    ui(Mode::Fail, "tests/fail", &target, WithoutDependencies, tmpdir.path(), false)?;
-    ui(Mode::Fail, "tests/miri-tests/fail", &target, WithoutDependencies, tmpdir.path(), false)?;
+    let suites = [
+        (Mode::Pass, "tests/pass", WithoutDependencies, true, None),
+        (Mode::Pass, "tests/miri-tests/pass", WithoutDependencies, true, None),
+        (Mode::Fail, "tests/fail", WithoutDependencies, true, None),
+        (Mode::Fail, "tests/miri-tests/fail", WithoutDependencies, true, None),
+        (Mode::Pass, "tests/pass-dep", WithDependencies, unsafe_deps, Some("--allow-unsafe-deps")),
+        (Mode::Fail, "tests/fail-dep", WithDependencies, unsafe_deps, Some("--allow-unsafe-deps")),
+        (Mode::Fail, "tests/cxx/fail", WithCxxDependencies, cxx, Some("--libcxx")),
+        (Mode::Fail, "tests/c/pass", WithCDependencies, true, None),
+    ];
 
-    if env::var("BSAN_UNSAFE_DEPS").is_ok() {
-        ui(Mode::Pass, "tests/pass-dep", &target, WithDependencies, tmpdir.path(), false)?;
-        ui(Mode::Fail, "tests/fail-dep", &target, WithDependencies, tmpdir.path(), false)?;
+    let mut ran_any = false;
+    for (mode, path, deps, enabled, required_flag) in suites {
+        let selected = filters.selects_any(Path::new(path));
+        if !enabled {
+            if filters.is_active() && selected {
+                let flag = required_flag.unwrap_or_default();
+                let msg =
+                    format!("## Skipping matching ui tests in {path}; pass `{flag}` to run them");
+                eprintln!("{}", msg.yellow().bold());
+            }
+            continue;
+        }
+        if !selected {
+            continue;
+        }
+        ran_any = true;
+        ui(mode, path, &target, deps, tmpdir.path(), false)?;
+    }
+
+    if filters.is_active() && !ran_any {
+        eprintln!("{}", "## No ui tests matched the given filters".yellow().bold());
     }
 
     Ok(())
+}
+
+/// The file filters passed on the command line, mirroring `ui_test::default_any_file_filter`.
+struct Filters {
+    files: Vec<String>,
+    skip: Vec<String>,
+    exact: bool,
+}
+
+impl Filters {
+    fn is_active(&self) -> bool {
+        !self.files.is_empty() || !self.skip.is_empty()
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        let path = path.display().to_string();
+        let contains = |filters: &[String]| {
+            filters.iter().any(|f| if self.exact { *f == path } else { path.contains(f.as_str()) })
+        };
+        !contains(&self.skip) && (self.files.is_empty() || contains(&self.files))
+    }
+
+    /// Returns `true` if any `.rs` test within `dir` (recursively) would be selected.
+    fn selects_any(&self, dir: &Path) -> bool {
+        if !self.is_active() {
+            return true;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return false };
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                self.selects_any(&path)
+            } else {
+                path.extension().is_some_and(|ext| ext == "rs") && self.matches(&path)
+            }
+        })
+    }
 }
